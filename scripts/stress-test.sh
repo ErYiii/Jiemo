@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT="${TMPDIR:-/tmp}/jiemo-stress"
 FILES=$(find Jiemo -name '*.swift' ! -name 'ShortcutNames.swift' ! -name 'SettingsView.swift' \
-  ! -name 'JiemoApp.swift' ! -name 'StatusBarMenuController.swift' ! -name 'AppDelegate.swift')
+  ! -name 'JiemoApp.swift' ! -name 'StatusBarMenuController.swift' ! -name 'AppDelegate.swift' ! -name 'PermissionGuideView.swift')
 # shellcheck disable=SC2086
 swiftc -O -swift-version 6 -o "$OUT" $FILES scripts/stress/main.swift
 "$OUT" "$@"

@@ -659,16 +659,22 @@ private struct QuickPreviewCardView: View {
                 Spacer(minLength: 0)
             }
             .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.45), radius: 1.5, y: 0.5)
             .lineLimit(1)
             .padding(.horizontal, 8)
             .padding(.bottom, 8)
             .background(alignment: .bottom) {
+                // 浅色截图（文档、网页）上白字也要清楚：底部加深到 80%，渐变区拉高让过渡更柔和
                 LinearGradient(
-                    colors: [.black.opacity(0), .black.opacity(0.62)],
+                    stops: [
+                        .init(color: .black.opacity(0), location: 0),
+                        .init(color: .black.opacity(0.5), location: 0.5),
+                        .init(color: .black.opacity(0.8), location: 1)
+                    ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 44)
+                .frame(height: 52)
                 .padding(.bottom, -8)
             }
         }

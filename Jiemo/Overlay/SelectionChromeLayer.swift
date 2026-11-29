@@ -127,13 +127,18 @@ final class SelectionChromeLayer: CALayer {
         )
     }
 
+    /// 尺寸标签当前位置（测试用）
+    var sizeBadgeFrame: CGRect { sizeBadge.frame }
+
     /// 更新选区尺寸标签（贴在锚点矩形左上角外侧）
     func updateSizeBadge(text: String?, anchor: CGRect) {
         place(sizeBadge, text: text, anchor: anchor)
     }
 
     /// 拖动框选时尺寸标签跟随光标：放在光标背离选区的一侧，绝不遮挡正在框选的内容
-    func updateSizeBadge(text: String, following cursor: CGPoint, selection: CGRect) {
+    ///
+    /// - Parameter obstacle: 需要避让的区域（放大镜面板）。标签与它重叠时贴到它的正上方，上方放不下则放到正下方
+    func updateSizeBadge(text: String, following cursor: CGPoint, selection: CGRect, avoiding obstacle: CGRect? = nil) {
         sizeBadge.text = text
         let size = sizeBadge.bounds.size
         let gap: CGFloat = 14
@@ -148,6 +153,11 @@ final class SelectionChromeLayer: CALayer {
         if y < 6 { y = cursor.y + gap }
         x = min(max(6, x), max(6, bounds.maxX - size.width - 6))
         y = min(max(6, y), max(6, bounds.maxY - size.height - 6))
+        if let obstacle, CGRect(x: x, y: y, width: size.width, height: size.height).intersects(obstacle) {
+            x = min(max(6, obstacle.minX), max(6, bounds.maxX - size.width - 6))
+            let above = obstacle.minY - 6 - size.height
+            y = above >= 6 ? above : min(obstacle.maxY + 6, bounds.maxY - size.height - 6)
+        }
         sizeBadge.frame = CGRect(origin: CGPoint(x: x.rounded(), y: y.rounded()), size: size)
         sizeBadge.isHidden = false
     }

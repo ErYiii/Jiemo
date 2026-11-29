@@ -70,7 +70,8 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
         case .arrow: return "arrow.up.right"
         case .pen: return "scribble.variable"
         case .highlight: return "highlighter"
-        case .text: return "textformat"
+        // 不用 textformat：中文系统下它会被替换成「格式」二字，容易误认为格式工具
+        case .text: return "character.cursor.ibeam"
         case .mosaic: return "checkerboard.rectangle"
         case .counter: return "1.circle"
         case .spotlight: return "light.max"
@@ -153,7 +154,7 @@ enum TextBackgroundStyle: String, CaseIterable, Identifiable, Equatable, Hashabl
 
     var symbolName: String {
         switch self {
-        case .none: return "textformat"
+        case .none: return "character"
         case .solidBadge: return "capsule.fill"
         case .frostedCard: return "rectangle.fill"
         }

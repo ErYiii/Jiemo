@@ -1684,7 +1684,11 @@ final class CanvasView: NSView {
                 : "\(pxW) × \(pxH)"
             if case .creating = stateMachine.dragMode, pendingSnap == nil {
                 // 拖动新建选区：尺寸标签跟随光标，视线不必离开正在拖动的角
-                chromeLayer.updateSizeBadge(text: text, following: lastPointerTopLeft, selection: selection)
+                // 放大镜同样贴在光标旁，标签需避开它，否则尺寸被面板盖住
+                let magnifierFrame = magnifierView.flatMap { $0.isHidden ? nil : $0.frame }
+                chromeLayer.updateSizeBadge(
+                    text: text, following: lastPointerTopLeft, selection: selection, avoiding: magnifierFrame
+                )
             } else {
                 let rawAnchor = isBeautifyActive
                     ? editorState.beautify.previewFrameRect(for: selection)

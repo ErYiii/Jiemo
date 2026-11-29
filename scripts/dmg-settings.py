@@ -13,7 +13,8 @@ filesystem = "HFS+"
 
 files = [app]
 symlinks = {"Applications": "/Applications"}
-hide_extensions = [app_name]   # 图标下显示“Jiemo”，不随用户的“显示所有扩展名”设置变化
+# 不使用 hide_extensions：它会给 App 包写入 com.apple.FinderInfo，
+# 用户拖进「应用程序」后签名严格校验失败（resource fork, Finder information … not allowed）
 
 icon = defines["volume_icon"]
 # 同目录下的 background@2x.png 会被自动合成为多分辨率 TIFF

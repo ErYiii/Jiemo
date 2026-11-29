@@ -1,0 +1,59 @@
+name: 🐞 问题反馈
+description: 截图、标注、导出、权限或安装方面的问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！从截墨菜单栏「反馈问题…」打开本页时，版本与系统信息会自动填好。
+        **请不要上传含有隐私信息的截图**，必要时先用截墨的「安全遮挡」打码。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 你做了什么、期望看到什么、实际看到了什么
+      placeholder: 例如：按 ⌃⇧A 后框选，回车复制，在微信里粘贴出的是上一张截图
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1.
+        2.
+        3.
+  - type: input
+    id: app-version
+    attributes:
+      label: 截墨版本
+      placeholder: 例如 1.0.0（12）——菜单栏「关于截墨」可查看
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS 版本
+      placeholder: 例如 macOS 15.2
+    validations:
+      required: true
+  - type: input
+    id: chip
+    attributes:
+      label: 芯片
+      placeholder: Apple 芯片（arm64）/ Intel（x86_64）
+  - type: dropdown
+    id: displays
+    attributes:
+      label: 显示器
+      options:
+        - 只有内建屏
+        - 内建屏 + 外接屏
+        - 只有外接屏
+        - 多块外接屏
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 诊断信息（可选）
+      description: 「设置 → 关于 → 诊断信息 → 复制」后粘贴到这里，不包含任何截图内容
+      render: text

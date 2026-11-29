@@ -1,0 +1,23 @@
+name: 💡 功能建议
+description: 想让截墨做得更好的想法
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提建议前可以先看看 README 的「路线图」与「设计取舍」，有些取舍是刻意的（例如不做独立编辑窗口、不联网）。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 遇到的场景
+      description: 你在做什么、哪一步不顺手？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的做法
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 其他工具是怎么做的（可选）

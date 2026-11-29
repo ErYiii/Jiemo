@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 🔐 安全问题
+    url: https://github.com/r0eXpeR/jiemo/security/advisories/new
+    about: 安全漏洞请私下报告，不要公开提 Issue（见 SECURITY.md）
+  - name: ❓ 打不开 / 提示无法验证
+    url: https://github.com/r0eXpeR/jiemo#首次打开
+    about: 首次打开被系统拦截、权限开了不生效等安装问题，请先看 README 的「首次打开」一节

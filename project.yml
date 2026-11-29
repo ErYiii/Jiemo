@@ -1,0 +1,107 @@
+name: Jiemo
+options:
+  bundleIdPrefix: io.github.r0exper
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  defaultConfig: Debug
+
+packages:
+  KeyboardShortcuts:
+    url: https://github.com/sindresorhus/KeyboardShortcuts
+    from: 2.0.0
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    PRODUCT_NAME: "$(TARGET_NAME)"
+    # 加固运行时只在 Release 开启：公证的硬性要求；Debug 开启会让测试包注入宿主时触发库校验
+    ENABLE_HARDENED_RUNTIME: NO
+    COMBINE_HIDPI_IMAGES: YES
+
+targets:
+  Jiemo:
+    type: application
+    platform: macOS
+    configFiles:
+      Debug: Configs/Signing.xcconfig
+      Release: Configs/Signing.xcconfig
+    sources:
+      - path: Jiemo
+        excludes:
+          - "Resources/Info.plist"
+      # MIT 等许可证要求随分发包附带第三方版权声明，关于页从这里读取
+      - path: THIRD_PARTY_NOTICES.md
+        buildPhase: resources
+    info:
+      path: Jiemo/Resources/Info.plist
+      # XcodeGen 每次 generate 都会按这里重写 Info.plist，键必须写在这里，直接改 plist 会丢失
+      properties:
+        LSUIElement: true
+        LSMinimumSystemVersion: "$(MACOSX_DEPLOYMENT_TARGET)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSHumanReadableCopyright: "Copyright © 2026 截墨 Jiemo 贡献者 · MIT 许可证"
+        # 应用本身只有中文界面；开发区域设为简体中文，系统控件（右键菜单、存储面板等）随之显示中文
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations: [zh-Hans]
+        LSApplicationCategoryType: public.app-category.productivity
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.r0exper.jiemo
+        INFOPLIST_FILE: Jiemo/Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+        ENABLE_PREVIEWS: YES
+        GENERATE_INFOPLIST_FILE: NO
+      configs:
+        Release:
+          ENABLE_HARDENED_RUNTIME: YES
+          # 发布包必须同时包含 Apple 芯片与 Intel 两种架构
+          ONLY_ACTIVE_ARCH: NO
+        # Debug 用独立 Bundle ID，与正式版的授权记录、偏好设置互不干扰
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: io.github.r0exper.jiemo.debug
+    dependencies:
+      - package: KeyboardShortcuts
+
+  JiemoTests:
+    type: bundle.unit-test
+    platform: macOS
+    configFiles:
+      Debug: Configs/Signing.xcconfig
+      Release: Configs/Signing.xcconfig
+    sources:
+      - path: JiemoTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.r0exper.jiemo.tests
+        GENERATE_INFOPLIST_FILE: YES
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Jiemo.app/Contents/MacOS/Jiemo"
+    dependencies:
+      - target: Jiemo
+
+schemes:
+  Jiemo:
+    build:
+      targets:
+        Jiemo: all
+        JiemoTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - JiemoTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

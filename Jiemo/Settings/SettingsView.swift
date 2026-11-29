@@ -1,0 +1,476 @@
+import AppKit
+import KeyboardShortcuts
+import SwiftUI
+
+/// 截墨偏好设置窗口（常规 / 快捷键 / 外观与速查 / 关于）
+struct SettingsView: View {
+
+    @Bindable var preferences: PreferencesStore
+
+    var body: some View {
+        TabView {
+            GeneralSettingsTab(preferences: preferences)
+                .tabItem {
+                    Label("常规", systemImage: "gearshape")
+                }
+
+            ShortcutsSettingsTab()
+                .tabItem {
+                    Label("快捷键", systemImage: "command")
+                }
+
+            StyleAndCheatsheetTab(preferences: preferences)
+                .tabItem {
+                    Label("外观与速查", systemImage: "sparkles")
+                }
+
+            AboutSettingsTab()
+                .tabItem {
+                    Label("关于", systemImage: "info.circle")
+                }
+        }
+        .frame(width: 520, height: 470)
+    }
+}
+
+// MARK: - 常规设置（精简聚焦高频核心选项）
+
+private struct GeneralSettingsTab: View {
+
+    @Bindable var preferences: PreferencesStore
+
+    private var fileNamePreview: String {
+        ExportService.makeFileName(
+            template: preferences.fileNameTemplate,
+            pixelSize: CGSize(width: 1440, height: 900)
+        )
+    }
+
+    var body: some View {
+        Form {
+            Section("截图体验") {
+                Picker("框选松手后", selection: $preferences.workflowMode) {
+                    ForEach(CaptureWorkflowMode.allCases) { mode in
+                        Text(mode.shortTitle).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text(preferences.workflowMode.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Toggle("截图后显示预览卡片（悬停可标注 / 贴图 / 保存，可直接拖出）", isOn: $preferences.showQuickPreviewCard)
+
+                if preferences.showQuickPreviewCard {
+                    Picker("卡片位置", selection: $preferences.quickPreviewCorner) {
+                        ForEach(QuickPreviewCorner.allCases) { corner in
+                            Text(corner.title).tag(corner)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if !preferences.showQuickPreviewCard {
+                    Toggle("完成时显示轻量底部提示胶囊", isOn: $preferences.showToastFeedback)
+                }
+
+                Toggle("默认显示像素放大镜（平时按 L 可随时呼出）", isOn: $preferences.showMagnifier)
+            }
+
+            Section("保存与文件命名") {
+                Picker("默认输出", selection: $preferences.defaultExportAction) {
+                    ForEach(DefaultExportAction.allCases) { action in
+                        Text(action.title).tag(action)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("图片色彩", selection: $preferences.exportColorProfile) {
+                        ForEach(ExportColorProfile.allCases) { profile in
+                            Text(profile.title).tag(profile)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(preferences.exportColorProfile.summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                LabeledContent("保存目录") {
+                    HStack(spacing: 6) {
+                        Text(preferences.saveDirectoryURL.path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 195, alignment: .trailing)
+
+                        Button("更改…") {
+                            preferences.chooseSaveDirectory()
+                        }
+
+                        Button {
+                            NSWorkspace.shared.open(preferences.saveDirectoryURL)
+                        } label: {
+                            Image(systemName: "folder")
+                        }
+                        .help("在访达中打开保存目录")
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    LabeledContent("命名格式") {
+                        TextField("截墨_{datetime}", text: $preferences.fileNameTemplate)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 240)
+                    }
+
+                    HStack(spacing: 6) {
+                        ForEach(PreferencesStore.fileNameTemplatePresets, id: \.template) { preset in
+                            Button(preset.title) {
+                                preferences.fileNameTemplate = preset.template
+                            }
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+
+                    Text("预览：\(fileNamePreview)    可用变量：{date} {time} {datetime} {width} {height}")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Section("应用") {
+                Picker("界面主题", selection: $preferences.appearanceMode) {
+                    ForEach(AppAppearanceMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                HStack(spacing: 20) {
+                    Toggle("开机自动启动", isOn: Binding(
+                        get: { preferences.launchAtLogin },
+                        set: { preferences.setLaunchAtLogin($0) }
+                    ))
+                    Toggle("完成提示音", isOn: $preferences.playCaptureSound)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+// MARK: - 全局快捷键设置
+
+private struct ShortcutsSettingsTab: View {
+    var body: some View {
+        Form {
+            Section("全局截图快捷键") {
+                KeyboardShortcuts.Recorder("区域截图（按默认工作流）", name: .captureRegion)
+                KeyboardShortcuts.Recorder("区域截图并直接标注", name: .captureRegionAndAnnotate)
+                KeyboardShortcuts.Recorder("全屏截图（当前鼠标屏）", name: .captureFullScreen)
+                KeyboardShortcuts.Recorder("重截上次区域", name: .captureLastRegion)
+            }
+
+            Section("一键切换顺手方案") {
+                HStack(spacing: 8) {
+                    Button("默认（⌃⇧A / E）") {
+                        KeyboardShortcuts.reset(
+                            .captureRegion,
+                            .captureRegionAndAnnotate,
+                            .captureFullScreen,
+                            .captureLastRegion
+                        )
+                    }
+
+                    Button("轻快（⌥A / E）") {
+                        KeyboardShortcuts.setShortcut(.init(.a, modifiers: [.option]), for: .captureRegion)
+                        KeyboardShortcuts.setShortcut(.init(.e, modifiers: [.option]), for: .captureRegionAndAnnotate)
+                        KeyboardShortcuts.setShortcut(.init(.f, modifiers: [.option]), for: .captureFullScreen)
+                        KeyboardShortcuts.setShortcut(.init(.r, modifiers: [.option]), for: .captureLastRegion)
+                    }
+
+                    Button("经典（⌥⌘A / E）") {
+                        KeyboardShortcuts.setShortcut(.init(.a, modifiers: [.option, .command]), for: .captureRegion)
+                        KeyboardShortcuts.setShortcut(.init(.e, modifiers: [.option, .command]), for: .captureRegionAndAnnotate)
+                        KeyboardShortcuts.setShortcut(.init(.f, modifiers: [.option, .command]), for: .captureFullScreen)
+                        KeyboardShortcuts.setShortcut(.init(.r, modifiers: [.option, .command]), for: .captureLastRegion)
+                    }
+                }
+
+                Text("小技巧：极速复制模式下按住 ⌥ 松手可直接进入原地标注；原地标注模式下按住 ⌘ 松手可直接复制。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+// MARK: - 默认外观与高频快捷键速查
+
+private struct StyleAndCheatsheetTab: View {
+
+    @Bindable var preferences: PreferencesStore
+
+    private let quickTips: [(keys: String, desc: String)] = [
+        ("L / C / ⇧C", "随时开关放大镜 / 复制 HEX / 复制 RGB"),
+        ("⇧ / ⌥ / 空格 + 拖动", "锁正方形 / 中心对称拉框 / 框选时平移选区"),
+        ("方向键 / ⌥ + 方向键", "微调选区位置或宽高（加 ⇧ 每次 10pt）"),
+        ("⌘A / ⌘D / Tab / ⌘Z", "全选屏幕 / 复制标注 / 切换标注 / 撤销"),
+        ("R O A P H T M N S（或 1~9）", "原地切换 9 种标注工具（滚轮实时调粗细）"),
+        ("B / ⌘P / ⌘S / 回车", "实时开关 macOS 外观 / 贴图置顶 / 保存 / 复制")
+    ]
+
+    var body: some View {
+        Form {
+            Section("默认标注画笔") {
+                LabeledContent("主标色") {
+                    HStack(spacing: 6) {
+                        ForEach(AnnotationColor.palette, id: \.self) { color in
+                            let selected = color.hexString.caseInsensitiveCompare(preferences.defaultColorHex) == .orderedSame
+                            Button {
+                                preferences.defaultColorHex = color.hexString
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(color.swiftUIColor)
+                                        .frame(width: 16, height: 16)
+                                        .overlay {
+                                            Circle().strokeBorder(.primary.opacity(0.24), lineWidth: 0.75)
+                                        }
+                                    if selected {
+                                        Circle()
+                                            .strokeBorder(Color.accentColor, lineWidth: 2)
+                                            .frame(width: 22, height: 22)
+                                    }
+                                }
+                                .frame(width: 24, height: 24)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                LabeledContent("线条粗细") {
+                    Picker("", selection: $preferences.defaultLineWidth) {
+                        ForEach(AnnotationStyle.lineWidthPresets, id: \.self) { width in
+                            Text("\(Int(width)) pt").tag(Double(width))
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 210)
+                }
+            }
+
+            Section("macOS 外观默认值（截图时按 B 实时开关并可「设为默认」）") {
+                HStack(spacing: 12) {
+                    BeautifyCompactPreview(config: preferences.defaultBeautifyConfig)
+                        .frame(width: 140, height: 84)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("默认开启外观", isOn: $preferences.defaultBeautifyEnabled)
+                        Picker("壁纸", selection: $preferences.defaultBeautifyBackground) {
+                            ForEach(BeautifyBackgroundPreset.allCases) { preset in
+                                Text(preset.title).tag(preset)
+                            }
+                        }
+                        .controlSize(.small)
+
+                        HStack(spacing: 12) {
+                            Toggle("标题栏", isOn: $preferences.defaultBeautifyHeader)
+                            Toggle("投影", isOn: $preferences.defaultBeautifyShadowEnabled)
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            Section("高频快捷键速查") {
+                ForEach(quickTips, id: \.keys) { tip in
+                    HStack {
+                        Text(tip.desc)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text(tip.keys)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.primary.opacity(0.07), in: .rect(cornerRadius: 4))
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// 紧凑型 macOS 外观迷你实时预览
+private struct BeautifyCompactPreview: View {
+    let config: BeautifyConfig
+
+    var body: some View {
+        ZStack {
+            if config.background == .transparent {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(.quaternary.opacity(0.55))
+            } else {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(
+                        LinearGradient(
+                            colors: config.background.gradientColors.map(\.swiftUIColor),
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+
+            VStack(spacing: 0) {
+                if config.showWindowHeader {
+                    HStack(spacing: 3) {
+                        Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34)).frame(width: 5, height: 5)
+                        Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18)).frame(width: 5, height: 5)
+                        Circle().fill(Color(red: 0.15, green: 0.79, blue: 0.25)).frame(width: 5, height: 5)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 6)
+                    .frame(height: 12)
+                    .background(config.darkWindowHeader ? Color(white: 0.18) : Color(white: 0.94))
+                }
+
+                Color(white: config.darkWindowHeader ? 0.13 : 0.99)
+                    .frame(height: 36)
+            }
+            .frame(width: 96)
+            .clipShape(.rect(cornerRadius: config.cornerRadius * 0.45))
+            .shadow(
+                color: config.shadowEnabled ? .black.opacity(0.32) : .clear,
+                radius: config.shadowEnabled ? 7 : 0,
+                x: 0,
+                y: config.shadowEnabled ? 3 : 0
+            )
+            .padding(max(4, config.padding * 0.25))
+        }
+        .animation(.easeOut(duration: 0.14), value: config)
+    }
+}
+
+// MARK: - 关于（版本、隐私、诊断、许可证）
+
+private struct AboutSettingsTab: View {
+
+    @State private var showsNotices = false
+    @State private var didCopyDiagnostics = false
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 14) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .frame(width: 52, height: 52)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("截墨 · Jiemo")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("版本 \(AppInfo.displayVersion)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        Text("免费开源 · MIT 许可证")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 6) {
+                        Button("检查更新…") { AppInfo.open(AppInfo.releasesURL) }
+                        Button("反馈问题…") { AppInfo.open(AppInfo.newIssueURL) }
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            Section("隐私") {
+                Label("不联网：没有任何网络请求，检查更新也只是在浏览器里打开发布页", systemImage: "wifi.slash")
+                Label("不收集：没有统计、崩溃上报和账号，截图只在剪贴板和你选的文件夹里", systemImage: "hand.raised")
+                Button("阅读完整隐私说明") { AppInfo.open(AppInfo.privacyURL) }
+                    .buttonStyle(.link)
+            }
+            .font(.caption)
+
+            Section("诊断信息") {
+                Text(AppInfo.diagnosticsText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                HStack {
+                    Text("反馈问题时附上这段信息，能更快定位原因（不包含任何截图内容）")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                    Button(didCopyDiagnostics ? "已复制" : "复制") {
+                        AppInfo.copyDiagnostics()
+                        didCopyDiagnostics = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            didCopyDiagnostics = false
+                        }
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            Section("许可与声明") {
+                HStack(spacing: 14) {
+                    Button("MIT 许可证") { AppInfo.open(AppInfo.licenseURL) }
+                    Button("第三方声明") { showsNotices = true }
+                    Button("项目主页") { AppInfo.open(AppInfo.repositoryURL) }
+                }
+                .buttonStyle(.link)
+                Text("本软件按“原样”提供，不附带任何明示或暗示的担保。截图与打码结果请在分享前自行核对；对截图内容的使用由使用者自行负责。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .formStyle(.grouped)
+        .sheet(isPresented: $showsNotices) {
+            ThirdPartyNoticesView { showsNotices = false }
+        }
+    }
+}
+
+/// 第三方开源软件版权声明（随 App 分发，满足 MIT 许可证的署名要求）
+private struct ThirdPartyNoticesView: View {
+
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                Text(AppInfo.thirdPartyNotices)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("完成", action: onClose)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(12)
+        }
+        .frame(width: 480, height: 380)
+    }
+}

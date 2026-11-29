@@ -1,0 +1,32 @@
+# macOS
+.DS_Store
+
+# Xcode（工程由 XcodeGen 生成，不入库）
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+build/
+*.xcresult
+
+# SwiftPM
+.build/
+.swiftpm/
+Package.resolved
+
+# 产物
+*.dmg
+*.app
+
+# 本地签名配置（含个人 Team ID 与证书指纹）
+Configs/Signing.local.xcconfig
+Build/
+
+# 签名与公证凭据：任何情况下都不入库
+*.p12
+*.cer
+*.pem
+*.keychain
+*.keychain-db
+*.mobileprovision
+.env

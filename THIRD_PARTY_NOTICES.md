@@ -23,3 +23,9 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ```
+
+## Windows 版
+
+Windows 程序调用操作系统提供的 .NET Framework 4.8、Windows Forms 和图像处理组件。便携包中包含截墨程序、应用配置和项目的 MIT 许可证。
+
+单元测试使用 [xUnit.net](https://github.com/xunit/xunit) 和 [Visual Studio 适配器](https://github.com/xunit/visualstudio.xunit)（[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)），以及 [Microsoft.NET.Test.Sdk](https://github.com/microsoft/vstest/blob/main/LICENSE)（MIT）。这些测试组件仅用于开发。

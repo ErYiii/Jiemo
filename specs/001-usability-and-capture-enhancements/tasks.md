@@ -164,7 +164,7 @@
 - [x] T057 运行 `swiftc -frontend -parse` 静态语法校验，修复解析错误（全部通过；本机无 Xcode，未做完整构建）
 - [ ] T058 在有 Xcode 的机器运行 `xcodegen generate && xcodebuild -scheme Jiemo test`，记录结果
 - [ ] T059 按 `quickstart.md` 执行手动验收清单
-- [ ] T060 提交到 fork 的 `001-usability-and-capture-enhancements` 分支
+- [x] T060 提交到 fork 的 `001-usability-and-capture-enhancements` 分支（提交 2d8af1c，已推送）
 
 ---
 

@@ -38,6 +38,34 @@ final class MagnifierView: NSView {
 
     private var cursorTopLeft: CGPoint = .zero
     private(set) var currentHexColor: String = "#000000"
+
+    /// 缓存的字体（nil 表示系统取不到该字体，此时跳过文字绘制）
+    ///
+    /// 三处文字以前在 draw 里每帧新建 NSFont，macOS 偶发在 CoreText 的
+    /// `TAttributes::ApplyFont` 里对字体属性字典插入 nil 而崩溃（EXC_CRASH / SIGABRT）。
+    /// 改为创建一次并校验可用性，取不到就不画文字，绝不让绘制路径抛异常。
+    private static let coordinateFont = makeFont(
+        monospaced: true, size: 10.5, weight: .medium
+    )
+    private static let hintFont = makeFont(
+        monospaced: false, size: 9.5, weight: .medium
+    )
+    private static let hexFont = makeFont(
+        monospaced: true, size: 11.5, weight: .semibold
+    )
+
+    private static func makeFont(
+        monospaced: Bool,
+        size: CGFloat,
+        weight: NSFont.Weight
+    ) -> NSFont? {
+        let font = monospaced
+            ? NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+            : NSFont.systemFont(ofSize: size, weight: weight)
+        // 校验：字体必须能解析出有效 PostScript 名，否则绘制时 CoreText 会拿到 nil 属性
+        guard let name = font.fontDescriptor.postscriptName, !name.isEmpty else { return nil }
+        return font
+    }
     private(set) var currentRGBColor: String = "rgb(0, 0, 0)"
     private var currentSampledColor: NSColor = .black
     private var copiedHintLabel: String?
@@ -272,25 +300,29 @@ final class MagnifierView: NSView {
         let pxY = lastSampledPixelY >= 0 ? lastSampledPixelY : Int((cursorTopLeft.y * backingScale).rounded(.down))
 
         let coordText = "\(pxX), \(pxY)" as NSString
-        let coordAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
-            .foregroundColor: NSColor(white: 0.72, alpha: 1.0)
-        ]
-        coordText.draw(at: NSPoint(x: 10, y: previewSize + 6), withAttributes: coordAttrs)
+        if let coordFont = Self.coordinateFont {
+            let coordAttrs: [NSAttributedString.Key: Any] = [
+                .font: coordFont,
+                .foregroundColor: NSColor(white: 0.72, alpha: 1.0)
+            ]
+            coordText.draw(at: NSPoint(x: 10, y: previewSize + 6), withAttributes: coordAttrs)
+        }
 
         let isCopied = copiedHintLabel != nil
         let hintText = (copiedHintLabel ?? "C 色值") as NSString
-        let hintAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
-            .foregroundColor: isCopied
-                ? NSColor.systemGreen
-                : NSColor(white: 0.54, alpha: 1.0)
-        ]
-        let hintSize = hintText.size(withAttributes: hintAttrs)
-        hintText.draw(
-            at: NSPoint(x: previewSize - hintSize.width - 9, y: previewSize + 6.5),
-            withAttributes: hintAttrs
-        )
+        if let hintFont = Self.hintFont {
+            let hintAttrs: [NSAttributedString.Key: Any] = [
+                .font: hintFont,
+                .foregroundColor: isCopied
+                    ? NSColor.systemGreen
+                    : NSColor(white: 0.54, alpha: 1.0)
+            ]
+            let hintSize = hintText.size(withAttributes: hintAttrs)
+            hintText.draw(
+                at: NSPoint(x: previewSize - hintSize.width - 9, y: previewSize + 6.5),
+                withAttributes: hintAttrs
+            )
+        }
 
         let swatchRect = CGRect(x: 10, y: previewSize + 24, width: 12, height: 12)
         ctx.setFillColor(currentSampledColor.cgColor)
@@ -300,11 +332,13 @@ final class MagnifierView: NSView {
         ctx.strokeEllipse(in: swatchRect)
 
         let hexText = currentHexColor as NSString
-        let hexAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .semibold),
-            .foregroundColor: NSColor.white
-        ]
-        hexText.draw(at: NSPoint(x: 28, y: previewSize + 23), withAttributes: hexAttrs)
+        if let hexFont = Self.hexFont {
+            let hexAttrs: [NSAttributedString.Key: Any] = [
+                .font: hexFont,
+                .foregroundColor: NSColor.white
+            ]
+            hexText.draw(at: NSPoint(x: 28, y: previewSize + 23), withAttributes: hexAttrs)
+        }
 
         // 外圈双层精致描边
         ctx.resetClip()

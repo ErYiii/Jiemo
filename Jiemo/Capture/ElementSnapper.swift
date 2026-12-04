@@ -96,39 +96,88 @@ enum ElementSnapper {
 
         let axPoint = Self.toAXPoint(globalAppKitPoint, primaryHeight: primaryScreenHeight)
 
-        let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, messagingTimeout)
+        // 关键：截墨自己的覆盖层铺满整屏，系统级命中只会打到它自己，
+        // 于是 pid == getpid() 被判定为无效，元素捕获永远不生效。
+        // 正确做法是先从窗口栈确定光标下的目标 App，再到该 App 内部命中。
+        guard let target = targetApplication(atAXPoint: axPoint) else { return nil }
+
+        let appElement = AXUIElementCreateApplication(target.pid)
+        AXUIElementSetMessagingTimeout(appElement, messagingTimeout)
 
         var hitElement: AXUIElement?
         let status = AXUIElementCopyElementAtPosition(
-            systemWide,
+            appElement,
             Float(axPoint.x),
             Float(axPoint.y),
             &hitElement
         )
         guard status == .success, let element = hitElement else { return nil }
 
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success, pid != getpid() else {
-            return nil
-        }
-
         // 从命中元素出发向下钻，取包含该点的最小元素
-        let target = deepestElement(
+        let deepest = deepestElement(
             from: element,
             containing: axPoint,
             depth: 0
         )
 
         // 目标元素自身的边界；不可用时向上取一层容器（AXGroup 常见无 bounds）
-        if let resolved = resolveCandidate(target, screenFrame: snapshotFrame, pid: pid) {
+        if let resolved = resolveCandidate(deepest, screenFrame: snapshotFrame, pid: target.pid) {
             return resolved
         }
-        if let parent = parentElement(of: target),
-           let resolved = resolveCandidate(parent, screenFrame: snapshotFrame, pid: pid) {
+        if let parent = parentElement(of: deepest),
+           let resolved = resolveCandidate(parent, screenFrame: snapshotFrame, pid: target.pid) {
             return resolved
+        }
+        // 兜底：退到该窗口自身边界，用户至少能截到一个可用的区域
+        return windowFallbackCandidate(target, screenFrame: snapshotFrame)
+    }
+
+    /// 光标下最上层的「非截墨」窗口所属进程
+    ///
+    /// CGWindowList 已按 z 序从前到后排列，取第一个包含该点的窗口即可。
+    /// 返回 pid，以及该窗口的 AX 全局矩形（左上原点），用作兜底候选。
+    private static func targetApplication(
+        atAXPoint axPoint: CGPoint
+    ) -> (pid: pid_t, frame: CGRect)? {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let ownPid = getpid()
+        for window in list {
+            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+                  pid != ownPid,
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let x = bounds["X"] as? CGFloat,
+                  let y = bounds["Y"] as? CGFloat,
+                  let width = bounds["Width"] as? CGFloat,
+                  let height = bounds["Height"] as? CGFloat,
+                  width >= minimumSide, height >= minimumSide
+            else { continue }
+            let rect = CGRect(x: x, y: y, width: width, height: height)
+            if rect.contains(axPoint) {
+                return (pid, rect)
+            }
         }
         return nil
+    }
+
+    /// 元素层面拿不到边界时，退回整个窗口的边界
+    private static func windowFallbackCandidate(
+        _ target: (pid: pid_t, frame: CGRect),
+        screenFrame: CGRect
+    ) -> ElementCandidate? {
+        let local = toLocalTopLeftFrame(
+            target.frame,
+            in: screenFrame,
+            primaryHeight: primaryScreenHeight
+        )
+        // 与整屏同尺寸说明就是桌面本身，交给窗口吸附
+        guard local.width < screenFrame.width || local.height < screenFrame.height else {
+            return nil
+        }
+        guard local.width >= minimumSide, local.height >= minimumSide else { return nil }
+        return ElementCandidate(frame: local, role: nil, pid: target.pid)
     }
 
     /// 在候选矩形中选出「包含该点且面积最小」的一个（纯函数，可单测）

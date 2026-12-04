@@ -97,6 +97,10 @@ final class CanvasView: NSView {
     private var isCommandKeyPressed: Bool = false
     /// 元素级捕获：当前鼠标命中的界面元素（空闲态、未按住 ⌘ 时有效）
     private var hoveredElement: ElementCandidate?
+    /// 待查询的最新目标点（鼠标移动只更新它，不排队）
+    private var pendingElementQuery: ElementQuery?
+    /// 是否已有一次后台命中查询在执行
+    private var isElementQueryInFlight = false
     /// 文档模式按住空格拖动手型平移的起点（窗口坐标与 clipView 初始偏移）
     private var documentPanStart: (mouseInWindow: CGPoint, clipOrigin: CGPoint)?
     private var trackingAreaRef: NSTrackingArea?
@@ -560,8 +564,14 @@ final class CanvasView: NSView {
     }
 
     /// 查询鼠标下的界面元素；元素级捕获关闭、按住 ⌘ 或权限不足时静默回退
+    ///
+    /// 性能要点：一次完整命中要遍历无障碍树，实测 8~36ms。若在 mouseMoved 里同步执行，
+    /// 主线程会被持续占住，高亮表现为「闪一下、跟不上鼠标」。
+    /// 这里改为后台查询：鼠标移动只登记「最新目标点」，同一时刻只跑一个查询，
+    /// 查完立即用最新点继续，确保高亮始终贴着光标且不阻塞主线程。
     private func updateHoveredElement(at point: CGPoint) {
         guard preferences.enableElementSnap, !isCommandKeyPressed, !isDocumentMode else {
+            pendingElementQuery = nil
             hoveredElement = nil
             return
         }
@@ -569,11 +579,47 @@ final class CanvasView: NSView {
             x: point.x + snapshot.screenFrameAppKit.minX,
             y: snapshot.screenFrameAppKit.maxY - point.y
         )
-        hoveredElement = ElementSnapper.candidate(
-            at: global,
-            in: snapshot.screenFrameAppKit,
+        pendingElementQuery = ElementQuery(
+            globalPoint: global,
+            screenFrame: snapshot.screenFrameAppKit,
             backingScale: snapshot.backingScaleFactor
         )
+        launchElementQueryIfIdle()
+    }
+
+    /// 结构化的查询请求（后台线程需要，故打包成值类型）
+    private struct ElementQuery: Sendable {
+        let globalPoint: CGPoint
+        let screenFrame: CGRect
+        let backingScale: CGFloat
+    }
+
+    /// 没有查询在执行时，取最新的一次请求发出去
+    private func launchElementQueryIfIdle() {
+        guard !isElementQueryInFlight, let request = pendingElementQuery else { return }
+        pendingElementQuery = nil
+        isElementQueryInFlight = true
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            // AX API 是线程安全的 C 接口，可在后台线程调用
+            let candidate = ElementSnapper.candidate(
+                at: request.globalPoint,
+                in: request.screenFrame,
+                backingScale: request.backingScale
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isElementQueryInFlight = false
+                if self.stateMachine.phase == .idle {
+                    self.hoveredElement = candidate
+                    self.syncOverlayLayers()
+                } else {
+                    self.hoveredElement = nil
+                }
+                // 查询期间鼠标若又移动过，立刻用最新点续查
+                self.launchElementQueryIfIdle()
+            }
+        }
     }
 
     /// 滚轮 / 触控板双指滚动实时微调当前工具的粗细、字号或打码强度（对标 Shottr / Snipaste 手感）
@@ -2332,7 +2378,7 @@ final class CanvasView: NSView {
             backdrop.update(cutout: cutout, dimmed: true, hover: nil)
             backdrop.updateBeautify(selection: selection, config: editorState.beautify)
         } else if stateMachine.phase == .idle {
-            // 空闲态不压暗（画面与桌面一致），悬停窗口只显示细描边，单击即可吸附
+            // 空闲态不压暗（画面与桌面一致），悬停元素只用蓝框标出，避免整屏闪烁
             let hover = isPointerInside ? stateMachine.hoveredWindow?.localFrameTopLeft : nil
             backdrop.update(cutout: nil, dimmed: false, hover: hover)
             backdrop.updateBeautify(selection: nil, config: editorState.beautify)

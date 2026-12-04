@@ -37,6 +37,9 @@ final class OverlayController {
     ///   - onConfirm: 确认导出回调（附带对应显示器快照与标注文档）
     ///   - onSave: 显式保存文件回调
     ///   - onPin: 桌面贴图置顶回调
+    ///   - launchesScrollCapture: 由长截图快捷键发起，框选松手直接进入长截图
+    ///   - onLongCapture: 长截图回调；为 nil 时不提供长截图入口。调用时覆盖层**不会**自动关闭，
+    ///     由长截图会话在拿到实时画面后调用 `dismissAll(fadeDuration:)` 淡出
     ///   - onCancel: 取消会话回调
     func present(
         snapshots: [CaptureSnapshot],
@@ -46,8 +49,11 @@ final class OverlayController {
         initialDocumentDisplayID: CGDirectDisplayID? = nil,
         forceAnnotateInPlace: Bool = false,
         onConfirm: @escaping (CaptureSnapshot, AnnotationDocument) -> Void,
+        onCopy: ((CaptureSnapshot, AnnotationDocument) -> Void)? = nil,
         onSave: @escaping (CaptureSnapshot, AnnotationDocument) -> Void,
         onPin: @escaping (CaptureSnapshot, AnnotationDocument) -> Void,
+        launchesScrollCapture: Bool = false,
+        onLongCapture: ((CaptureSnapshot, AnnotationDocument) -> Void)? = nil,
         onCancel: @escaping () -> Void
     ) {
         dismissAll()
@@ -80,7 +86,8 @@ final class OverlayController {
                 preferences: preferences,
                 initialSelection: initialSelection,
                 initialDocument: matchedDoc,
-                forceAnnotateInPlace: forceAnnotateInPlace || matchedDoc != nil || initialSelection != nil
+                forceAnnotateInPlace: forceAnnotateInPlace || matchedDoc != nil || initialSelection != nil,
+                launchesScrollCapture: launchesScrollCapture
             )
 
             // 分层组装：底座（底图 + 遮罩 + macOS 外观实时预览 + 悬停描边）在下，交互画布在上
@@ -106,8 +113,13 @@ final class OverlayController {
                 }
             }
 
-            canvas.onSelectionActivated = { [weak self] in
+            canvas.onSelectionActivated = { [weak self, weak window, weak canvas] in
                 guard let self else { return }
+                // 跨屏新建选区时立即切换当前屏为 keyWindow，确保回车/⌘C/方向键/数字工具键生效
+                window?.makeKey()
+                if let canvas {
+                    window?.makeFirstResponder(canvas)
+                }
                 for entry in self.entries where entry.displayID != displayID {
                     entry.canvas.deactivateIdleVisuals()
                 }
@@ -118,6 +130,13 @@ final class OverlayController {
                 onConfirm(snapshot, document)
             }
 
+            if let onCopy {
+                canvas.onCopyExport = { [weak self] document in
+                    self?.dismissAll()
+                    onCopy(snapshot, document)
+                }
+            }
+
             canvas.onSaveExport = { [weak self] document in
                 self?.dismissAll()
                 onSave(snapshot, document)
@@ -126,6 +145,15 @@ final class OverlayController {
             canvas.onPinExport = { [weak self] document in
                 self?.dismissAll()
                 onPin(snapshot, document)
+            }
+
+            if let onLongCapture {
+                canvas.onLongCaptureExport = { [weak self] document in
+                    guard let self else { return }
+                    // 其它屏的覆盖层立即撤掉，本屏保留到长截图拿到实时画面
+                    self.dismissEntries { $0.displayID != displayID }
+                    onLongCapture(snapshot, document)
+                }
             }
 
             canvas.onCancelAll = { [weak self] in
@@ -163,22 +191,61 @@ final class OverlayController {
     }
 
     /// 彻底关闭所有覆盖层窗口并立即释放冻结图与滤镜缓存
-    func dismissAll() {
+    ///
+    /// - Parameter fadeDuration: 大于 0 时先淡出再关闭（长截图「冻结画面溶解成实时桌面」）。
+    ///   淡出期间会话已视为结束（`isActive == false`），窗口不再接收鼠标。
+    func dismissAll(fadeDuration: TimeInterval = 0) {
         guard !entries.isEmpty else { return }
         let current = entries
         entries.removeAll(keepingCapacity: false)
 
-        for entry in current {
-            entry.window.onEscapeFallback = nil
-            entry.canvas.teardown()
-            entry.window.contentView = nil
-            entry.window.orderOut(nil)
-            entry.window.close()
+        if fadeDuration > 0, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            for entry in current {
+                entry.window.onEscapeFallback = nil
+                entry.window.ignoresMouseEvents = true
+            }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = fadeDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                for entry in current {
+                    entry.window.animator().alphaValue = 0
+                }
+            } completionHandler: {
+                MainActor.assumeIsolated {
+                    for entry in current {
+                        Self.release(entry)
+                    }
+                }
+            }
+        } else {
+            for entry in current {
+                Self.release(entry)
+            }
         }
 
         NSCursor.arrow.set()
         restoreFocusIfNeeded()
         AppLogger.overlay.debug("覆盖层已关闭并释放所有图像缓存")
+    }
+
+    /// 只关闭满足条件的屏幕（长截图时先撤掉其它屏，本屏留到实时画面就绪）
+    private func dismissEntries(where predicate: (SessionEntry) -> Bool) {
+        let (removed, kept) = entries.reduce(into: ([SessionEntry](), [SessionEntry]())) { result, entry in
+            if predicate(entry) { result.0.append(entry) } else { result.1.append(entry) }
+        }
+        guard !removed.isEmpty else { return }
+        entries = kept
+        for entry in removed {
+            Self.release(entry)
+        }
+    }
+
+    private static func release(_ entry: SessionEntry) {
+        entry.window.onEscapeFallback = nil
+        entry.canvas.teardown()
+        entry.window.contentView = nil
+        entry.window.orderOut(nil)
+        entry.window.close()
     }
 
     /// 若截图过程中截墨被激活（文字输入），关闭后把前台还给原来的 App

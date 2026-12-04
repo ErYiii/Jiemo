@@ -195,4 +195,27 @@ final class SelectionStateMachineTests: XCTestCase {
         XCTAssertEqual(sm.phase, .annotating)
         XCTAssertEqual(sm.selection, CGRect(x: 80, y: 100, width: 220, height: 150))
     }
+
+    func testSmallSelectionHitTestPrefersNearestHandle() {
+        // 12×12 小选区：四个角手柄在 8pt 容差内互相重叠，应命中离指针最近的角而不是总偏向 topLeft
+        let sm = SelectionStateMachine(
+            screenBounds: screenBounds,
+            initialSelection: CGRect(x: 100, y: 100, width: 12, height: 12)
+        )
+        XCTAssertEqual(sm.hitTestHandle(at: CGPoint(x: 112, y: 112)), .bottomRight)
+        XCTAssertEqual(sm.hitTestHandle(at: CGPoint(x: 112, y: 100)), .topRight)
+        XCTAssertEqual(sm.hitTestHandle(at: CGPoint(x: 100, y: 112)), .bottomLeft)
+    }
+
+    func testCancelExportingRestoresEditingPhase() {
+        var sm = SelectionStateMachine(
+            screenBounds: screenBounds,
+            initialSelection: CGRect(x: 100, y: 100, width: 200, height: 150)
+        )
+        sm.setAnnotating(true)
+        sm.beginExporting()
+        XCTAssertEqual(sm.phase, .exporting)
+        sm.cancelExporting(hasActiveTool: true)
+        XCTAssertEqual(sm.phase, .annotating)
+    }
 }

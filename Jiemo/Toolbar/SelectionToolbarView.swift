@@ -19,7 +19,7 @@ struct SelectionToolbarView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
             }
         }
-        .padding(4)
+        .padding(14)
         .animation(.spring(response: 0.22, dampingFraction: 0.86), value: editorState.shouldShowSecondaryBar)
         .animation(.easeOut(duration: 0.14), value: editorState.isBeautifyPanelOpen)
         .animation(.easeOut(duration: 0.12), value: editorState.effectiveStyleKind)
@@ -82,15 +82,17 @@ private struct PrimaryToolBar: View {
             ToolbarDivider()
 
             // macOS 外观美化开关（圆角 / 红黄绿标题栏 / 壁纸投影）
-            ToolbarIconButton(
-                symbolName: "macwindow",
-                tooltip: "macOS 外观美化（B）",
-                isSelected: editorState.isBeautifyPanelOpen,
-                hasAccentDot: editorState.beautify.isEnabled && !editorState.isBeautifyPanelOpen,
-                action: { editorState.toggleBeautifyPanel() }
-            )
+            if editorState.canBeautify {
+                ToolbarIconButton(
+                    symbolName: "macwindow",
+                    tooltip: "macOS 外观美化（B）",
+                    isSelected: editorState.isBeautifyPanelOpen,
+                    hasAccentDot: editorState.beautify.isEnabled && !editorState.isBeautifyPanelOpen,
+                    action: { editorState.toggleBeautifyPanel() }
+                )
 
-            ToolbarDivider()
+                ToolbarDivider()
+            }
 
             ToolbarIconButton(
                 symbolName: "arrow.uturn.backward",
@@ -107,6 +109,14 @@ private struct PrimaryToolBar: View {
             )
 
             ToolbarDivider()
+
+            if editorState.canLongCapture {
+                ToolbarIconButton(
+                    symbolName: "rectangle.expand.vertical",
+                    tooltip: "长截图：滚动页面自动拼接（⌘L）",
+                    action: { editorState.onLongCapture?() }
+                )
+            }
 
             ToolbarIconButton(
                 symbolName: "pin",
@@ -604,7 +614,7 @@ private struct LineWidthSelector: View {
                     .contentShape(Circle())
                 }
                 .buttonStyle(PressableButtonStyle())
-                .help("线条粗细 \(Int(preset))pt（支持滚轮微调）")
+                .help("线条粗细 \(preset.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(preset))" : String(format: "%.1f", preset))pt（支持滚轮微调）")
             }
         }
     }

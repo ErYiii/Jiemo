@@ -281,4 +281,23 @@ final class ExportServiceTests: XCTestCase {
         XCTAssertEqual(rgba(image, 0, 0).a, 0, "圆角外应透明")
         XCTAssertEqual(rgba(image, 200, 120).a, 255, "卡片中心应不透明")
     }
+
+    /// 回归：HDR / Extended Linear / 特殊色空间下 makeBitmapContext 必须安全降级，绝不返回 nil 导致打码失效
+    func testMakeBitmapContextFallsBackFromUnsupportedColorSpace() {
+        let extendedLinear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
+        let ctx = ExportService.makeBitmapContext(
+            width: 64,
+            height: 64,
+            preferredColorSpace: extendedLinear
+        )
+        XCTAssertNotNil(ctx, "8-bit 上下文遇到不支持的色空间应自动降级到 P3/sRGB")
+
+        let gray = CGColorSpaceCreateDeviceGray()
+        let ctxFromGray = ExportService.makeBitmapContext(
+            width: 64,
+            height: 64,
+            preferredColorSpace: gray
+        )
+        XCTAssertNotNil(ctxFromGray, "灰度色空间传入 32-bit BGRA 上下文应自动降级")
+    }
 }

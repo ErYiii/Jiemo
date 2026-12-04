@@ -247,8 +247,11 @@ enum AppTranslocation {
     private typealias IsTranslocatedFn = @convention(c) (CFURL, UnsafeMutablePointer<Bool>, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Bool
     private typealias OriginalPathFn = @convention(c) (CFURL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
 
+    private nonisolated(unsafe) static let securityHandle: UnsafeMutableRawPointer? =
+        dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY)
+
     private static func symbol<T>(_ name: String, as type: T.Type) -> T? {
-        guard let handle = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+        guard let handle = securityHandle,
               let pointer = dlsym(handle, name) else {
             return nil
         }

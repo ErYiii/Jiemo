@@ -43,6 +43,47 @@ enum ExportService {
 
     /// sRGB 色彩空间（导出默认目标：所有设备、浏览器、聊天软件都按 sRGB 解读）
     static let sRGBColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    /// Display P3 色彩空间（广色域降级目标）
+    static let displayP3ColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? sRGBColorSpace
+    /// 默认 8-bit BGRA 位图格式
+    static let defaultBitmapInfo: UInt32 =
+        CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+
+    /// 创建安全的 8-bit 位图上下文：在 HDR / XDR / 特殊显示器 ICC Profile 无法创建 8-bit 上下文时，
+    /// 自动按「首选色空间 → Display P3 → sRGB」顺序降级，杜绝打码静默失效或导出报错
+    static func makeBitmapContext(
+        width: Int,
+        height: Int,
+        preferredColorSpace: CGColorSpace?,
+        bytesPerRow: Int = 0,
+        bitmapInfo: UInt32 = defaultBitmapInfo
+    ) -> CGContext? {
+        guard width > 0, height > 0 else { return nil }
+        var candidates: [CGColorSpace] = []
+        if let preferred = preferredColorSpace {
+            candidates.append(preferred)
+        }
+        if preferredColorSpace?.name != displayP3ColorSpace.name {
+            candidates.append(displayP3ColorSpace)
+        }
+        if preferredColorSpace?.name != sRGBColorSpace.name {
+            candidates.append(sRGBColorSpace)
+        }
+        for space in candidates {
+            if let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: space,
+                bitmapInfo: bitmapInfo
+            ) {
+                return ctx
+            }
+        }
+        return nil
+    }
 
     /// 将冻结截图、标注与可选的 macOS 外观美化合成为高分辨率 CGImage
     ///
@@ -79,21 +120,16 @@ enum ExportService {
         let sourceColorSpace = frozenImage.colorSpace ?? sRGBColorSpace
         let colorSpace = outputColorSpace ?? sourceColorSpace
         let needsColorConversion = colorSpace.name != sourceColorSpace.name
-        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
         // 第 1 阶段：合成带标注的选区图像（无标注且无需转色时零额外重绘，逐像素无损）
         let annotatedImage: CGImage
         if document.items.isEmpty && !needsColorConversion {
             annotatedImage = croppedBase
         } else {
-            guard let ctx = CGContext(
-                data: nil,
+            guard let ctx = makeBitmapContext(
                 width: pixelWidth,
                 height: pixelHeight,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: bitmapInfo
+                preferredColorSpace: colorSpace
             ) else {
                 throw ExportError.contextCreationFailed
             }
@@ -172,16 +208,11 @@ enum ExportService {
         )
         let outPixelWidth = max(1, Int((finalSizePt.width * backingScale).rounded()))
         let outPixelHeight = max(1, Int((finalSizePt.height * backingScale).rounded()))
-        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-        guard let ctx = CGContext(
-            data: nil,
+        guard let ctx = makeBitmapContext(
             width: outPixelWidth,
             height: outPixelHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
+            preferredColorSpace: colorSpace
         ) else {
             throw ExportError.contextCreationFailed
         }

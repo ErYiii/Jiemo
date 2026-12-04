@@ -39,26 +39,33 @@ enum PermissionService {
         return granted
     }
 
-    /// 清除本 App 的屏幕录制授权记录并重新注册
+    /// 清除本 App 的屏幕录制授权记录并重新注册（异步后台执行 tccutil，避免阻塞主线程）
     ///
     /// 场景：签名变化（如 ad-hoc 改为证书签名、证书续期）后，TCC 中旧记录
     /// 绑定的代码要求与当前 App 不匹配，系统设置里开关显示已开启但实际无效。
     /// 重置后重新请求，系统会以当前签名重新登记到列表中。
-    static func resetScreenCapturePermission() {
-        guard let bundleID = Bundle.main.bundleIdentifier else { return }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-        process.arguments = ["reset", "ScreenCapture", bundleID]
-        do {
-            try process.run()
-            process.waitUntilExit()
-            AppLogger.capture.info("已重置屏幕录制授权记录，退出码：\(process.terminationStatus, privacy: .public)")
-        } catch {
-            AppLogger.capture.error("重置授权记录失败：\(error.localizedDescription, privacy: .public)")
+    static func resetScreenCapturePermission(completion: (@MainActor () -> Void)? = nil) {
+        guard let bundleID = Bundle.main.bundleIdentifier else {
+            completion?()
+            return
         }
 
-        requestScreenCapturePermission()
+        Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            process.arguments = ["reset", "ScreenCapture", bundleID]
+            do {
+                try process.run()
+                process.waitUntilExit()
+                AppLogger.capture.info("已重置屏幕录制授权记录，退出码：\(process.terminationStatus, privacy: .public)")
+            } catch {
+                AppLogger.capture.error("重置授权记录失败：\(error.localizedDescription, privacy: .public)")
+            }
+            await MainActor.run {
+                requestScreenCapturePermission()
+                completion?()
+            }
+        }
     }
 
     /// 直接打开「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」页面

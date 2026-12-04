@@ -116,21 +116,38 @@ final class InlineTextEditor: NSTextView {
         updateDynamicFrame()
     }
 
-    /// 根据当前文本内容平滑扩展尺寸并约束在选区范围内
+    /// 中文/日文输入法在拼音组合态不会触发 didChangeText：同步扩张输入框，避免卡死在 110pt 窄条里疯狂折行
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        updateDynamicFrame()
+    }
+
+    /// 根据当前文本内容平滑扩展尺寸并约束在选区范围内（与 CoreText 渲染引擎同步测高，杜绝提交后末行被裁切）
     func updateDynamicFrame() {
         guard let layoutManager, let textContainer else { return }
-        let maxAllowedWidth = max(minimumWidth, constrainingBounds.maxX - frame.minX - 8)
+        let availableWidth = max(48, constrainingBounds.maxX - frame.minX - 8)
+        let effectiveMinWidth = min(minimumWidth, availableWidth)
+        let maxAllowedWidth = max(effectiveMinWidth, availableWidth)
         // 排版宽度 = 编辑框宽度 - 左右内边距，与成品渲染的文字区域宽度一致，保证换行位置相同
-        let layoutWidth = maxAllowedWidth - Self.horizontalInset * 2
+        let layoutWidth = max(24, maxAllowedWidth - Self.horizontalInset * 2)
         textContainer.containerSize = NSSize(width: layoutWidth, height: .greatestFiniteMagnitude)
         layoutManager.ensureLayout(for: textContainer)
 
         let used = layoutManager.usedRect(for: textContainer)
-        let lineHeight = currentStyle.fontSize * 1.40
-        // 额外 4pt 余量，防止成品排版因浮点误差把最后一个字挤到下一行
-        let targetWidth = min(maxAllowedWidth, max(minimumWidth, ceil(used.width) + Self.horizontalInset * 2 + 4))
-        let targetHeight = max(lineHeight + 14, ceil(used.height) + 14)
-        let maxAllowedHeight = max(lineHeight + 14, constrainingBounds.maxY - frame.minY - 6)
+        let coreTextSize = string.isEmpty
+            ? CGSize.zero
+            : AnnotationRenderer.measureTextSize(
+                text: string,
+                fontSize: currentStyle.fontSize,
+                maxWidth: layoutWidth
+            )
+        let contentWidth = max(ceil(used.width), ceil(coreTextSize.width))
+        let contentHeight = max(ceil(used.height), ceil(coreTextSize.height))
+        let lineHeight = currentStyle.fontSize * 1.42
+        // 额外 4pt 宽度余量，防止成品排版因浮点误差把最后一个字挤到下一行
+        let targetWidth = min(maxAllowedWidth, max(effectiveMinWidth, contentWidth + Self.horizontalInset * 2 + 4))
+        let targetHeight = max(lineHeight + Self.verticalInset * 2 + 4, contentHeight + Self.verticalInset * 2 + 4)
+        let maxAllowedHeight = max(lineHeight + Self.verticalInset * 2 + 4, constrainingBounds.maxY - frame.minY - 4)
 
         frame.size = CGSize(
             width: targetWidth,

@@ -106,9 +106,17 @@ actor CaptureService {
             throw CaptureError.noDisplaysFound
         }
         let screenDescriptors: [ScreenDescriptor]
-        if let point = containingPoint,
-           let match = allDescriptors.first(where: { $0.frameAppKit.contains(point) }) {
-            screenDescriptors = [match]
+        if let point = containingPoint {
+            if let match = allDescriptors.first(where: { $0.frameAppKit.contains(point) }) {
+                screenDescriptors = [match]
+            } else if let nearest = allDescriptors.min(by: {
+                Self.squaredDistance(from: point, to: $0.frameAppKit) < Self.squaredDistance(from: point, to: $1.frameAppKit)
+            }) {
+                // 鼠标顶在副屏最右/最下边缘时（半开区间 contains 返回 false），选距离最近的屏幕兜底，不误截主屏
+                screenDescriptors = [nearest]
+            } else {
+                screenDescriptors = allDescriptors
+            }
         } else {
             screenDescriptors = allDescriptors
         }
@@ -318,12 +326,16 @@ actor CaptureService {
             }
 
             let ownerName = dict[kCGWindowOwnerName as String] as? String ?? ""
-            if ownerName == "Window Server" || ownerName == "WindowManager" || ownerName == "Dock" {
-                guard bounds.width > 120 && bounds.height > 80 else { continue }
+            let title = dict[kCGWindowName as String] as? String ?? ""
+            // 彻底排除 WindowServer/WindowManager 合成器透明全屏层以及无标题的 Dock 辅助透明层
+            if ownerName == "Window Server" || ownerName == "WindowManager" {
+                continue
+            }
+            if ownerName == "Dock" && title.isEmpty {
+                continue
             }
 
             let windowID = CGWindowID(dict[kCGWindowNumber as String] as? UInt32 ?? 0)
-            let title = dict[kCGWindowName as String] as? String ?? ""
 
             result.append(
                 RawWindowEntry(
@@ -365,6 +377,13 @@ actor CaptureService {
             )
         }
         return result
+    }
+
+    /// 点到矩形边界的最短欧氏距离平方（矩形内为 0）
+    private static func squaredDistance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return dx * dx + dy * dy
     }
 }
 

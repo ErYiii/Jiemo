@@ -26,6 +26,12 @@ extension KeyboardShortcuts.Name {
         default: .init(.r, modifiers: [.control, .shift])
     )
 
+    /// 长截图（默认 ⌃⇧L）：框选后滚动页面自动拼接；长截图进行中再按一次即完成
+    static let captureScrolling = Self(
+        "captureScrolling",
+        default: .init(.l, modifiers: [.control, .shift])
+    )
+
     /// 当前区域截图快捷键的显示文本（如 “⌃⇧A”），未设置时为 nil
     @MainActor
     static var captureRegionDisplay: String? {

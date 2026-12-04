@@ -177,6 +177,7 @@ private struct ShortcutsSettingsTab: View {
                 KeyboardShortcuts.Recorder("区域截图并直接标注", name: .captureRegionAndAnnotate)
                 KeyboardShortcuts.Recorder("全屏截图（当前鼠标屏）", name: .captureFullScreen)
                 KeyboardShortcuts.Recorder("重截上次区域", name: .captureLastRegion)
+                KeyboardShortcuts.Recorder("长截图（滚动拼接）", name: .captureScrolling)
             }
 
             Section("一键切换顺手方案") {
@@ -186,7 +187,8 @@ private struct ShortcutsSettingsTab: View {
                             .captureRegion,
                             .captureRegionAndAnnotate,
                             .captureFullScreen,
-                            .captureLastRegion
+                            .captureLastRegion,
+                            .captureScrolling
                         )
                     }
 
@@ -195,6 +197,7 @@ private struct ShortcutsSettingsTab: View {
                         KeyboardShortcuts.setShortcut(.init(.e, modifiers: [.option]), for: .captureRegionAndAnnotate)
                         KeyboardShortcuts.setShortcut(.init(.f, modifiers: [.option]), for: .captureFullScreen)
                         KeyboardShortcuts.setShortcut(.init(.r, modifiers: [.option]), for: .captureLastRegion)
+                        KeyboardShortcuts.setShortcut(.init(.l, modifiers: [.option]), for: .captureScrolling)
                     }
 
                     Button("经典（⌥⌘A / E）") {
@@ -202,10 +205,11 @@ private struct ShortcutsSettingsTab: View {
                         KeyboardShortcuts.setShortcut(.init(.e, modifiers: [.option, .command]), for: .captureRegionAndAnnotate)
                         KeyboardShortcuts.setShortcut(.init(.f, modifiers: [.option, .command]), for: .captureFullScreen)
                         KeyboardShortcuts.setShortcut(.init(.r, modifiers: [.option, .command]), for: .captureLastRegion)
+                        KeyboardShortcuts.setShortcut(.init(.l, modifiers: [.option, .command]), for: .captureScrolling)
                     }
                 }
 
-                Text("小技巧：极速复制模式下按住 ⌥ 松手可直接进入原地标注；原地标注模式下按住 ⌘ 松手可直接复制。")
+                Text("小技巧：极速复制模式下按住 ⌥ 松手可直接进入原地标注；原地标注模式下按住 ⌘ 松手可直接复制。框好选区后按 ⌘L 可转为长截图。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -262,7 +266,10 @@ private struct StyleAndCheatsheetTab: View {
                 LabeledContent("线条粗细") {
                     Picker("", selection: $preferences.defaultLineWidth) {
                         ForEach(AnnotationStyle.lineWidthPresets, id: \.self) { width in
-                            Text("\(Int(width)) pt").tag(Double(width))
+                            let label = width.truncatingRemainder(dividingBy: 1) == 0
+                                ? "\(Int(width)) pt"
+                                : String(format: "%.1f pt", width)
+                            Text(label).tag(Double(width))
                         }
                     }
                     .labelsHidden()

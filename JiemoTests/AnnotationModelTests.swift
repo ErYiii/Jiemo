@@ -138,5 +138,33 @@ final class AnnotationModelTests: XCTestCase {
         // 再次切回高亮笔应记住刚刚给高亮笔挑的翠绿
         state.toggleTool(.highlight)
         XCTAssertEqual(state.style.color, customGreen)
+
+        // 经由 V / Esc / Tab 的 syncActiveTool(nil) 退出高亮笔，也必须恢复常规主色
+        state.syncActiveTool(nil)
+        XCTAssertEqual(state.style.color, customBlue)
+    }
+
+    func testCoreTextMeasureTextSizeAndScaledFontSize() {
+        let small = AnnotationRenderer.measureTextSize(
+            text: "这是一段中文与 English 混排的多行标注测试文本",
+            fontSize: 16,
+            maxWidth: 140
+        )
+        let large = AnnotationRenderer.measureTextSize(
+            text: "这是一段中文与 English 混排的多行标注测试文本",
+            fontSize: 32,
+            maxWidth: 140
+        )
+        XCTAssertGreaterThan(large.height, small.height, "字号放大后 CoreText 测得高度必须随之增大")
+
+        let textItem = Annotation(
+            kind: .text,
+            frame: CGRect(x: 10, y: 10, width: 120, height: 30),
+            style: AnnotationStyle(fontSize: 18),
+            text: "标题文字"
+        )
+        let enlarged = textItem.scaled(to: CGRect(x: 10, y: 10, width: 240, height: 60))
+        XCTAssertGreaterThan(enlarged.style.fontSize, 18, "拖拽文字角手柄放大应同步放大字号")
+        XCTAssertGreaterThanOrEqual(enlarged.frame.height, 60)
     }
 }

@@ -9,6 +9,9 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     var onCaptureRegionAndAnnotate: (() -> Void)?
     var onCaptureFullScreen: (() -> Void)?
     var onCaptureLastRegion: (() -> Void)?
+    var onCaptureScrolling: (() -> Void)?
+    var onCancelScrollCapture: (() -> Void)?
+    var isScrollCapturing: (() -> Bool)?
     var onAnnotateLastCapture: (() -> Void)?
     var onPinLastCapture: (() -> Void)?
     var hasLastEditableSession: (() -> Bool)?
@@ -64,12 +67,14 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        // 截图
+        let scrolling = isScrollCapturing?() ?? false
+        // 截图（长截图进行中禁用互斥入口，避免冻结画面打断正在滚动的页面）
         menu.addItem(makeItem(
             preferences.workflowMode == .quickCopy ? "区域截图" : "区域截图并标注",
             symbol: "viewfinder",
             action: #selector(handleCaptureRegion),
-            shortcut: .captureRegion
+            shortcut: .captureRegion,
+            enabled: !scrolling
         ))
         // 原地标注模式下“区域截图”本身就会进入标注，这一项与上面重复，隐藏
         menu.addItem(makeItem(
@@ -77,26 +82,41 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             symbol: "pencil.tip.crop.circle",
             action: #selector(handleCaptureRegionAndAnnotate),
             shortcut: .captureRegionAndAnnotate,
+            enabled: !scrolling,
             hidden: preferences.workflowMode != .quickCopy
         ))
         menu.addItem(makeItem(
             "全屏截图",
             symbol: "macwindow",
             action: #selector(handleCaptureFullScreen),
-            shortcut: .captureFullScreen
+            shortcut: .captureFullScreen,
+            enabled: !scrolling
         ))
         menu.addItem(makeItem(
             "重截上次区域",
             symbol: "arrow.counterclockwise",
             action: #selector(handleCaptureLastRegion),
             shortcut: .captureLastRegion,
-            enabled: preferences.lastCaptureRegion != nil
+            enabled: !scrolling && preferences.lastCaptureRegion != nil
         ))
+        menu.addItem(makeItem(
+            scrolling ? "完成长截图" : "长截图",
+            symbol: scrolling ? "checkmark.circle" : "rectangle.expand.vertical",
+            action: #selector(handleCaptureScrolling),
+            shortcut: .captureScrolling
+        ))
+        if scrolling {
+            menu.addItem(makeItem(
+                "取消长截图",
+                symbol: "xmark.circle",
+                action: #selector(handleCancelScrollCapture)
+            ))
+        }
 
         menu.addItem(.separator())
 
         // 最近一次截图
-        let canEditLast = hasLastEditableSession?() ?? false
+        let canEditLast = !scrolling && (hasLastEditableSession?() ?? false)
         menu.addItem(makeItem(
             "标注上次截图",
             symbol: "pencil.and.scribble",
@@ -187,6 +207,14 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
     @objc private func handleCaptureLastRegion() {
         onCaptureLastRegion?()
+    }
+
+    @objc private func handleCaptureScrolling() {
+        onCaptureScrolling?()
+    }
+
+    @objc private func handleCancelScrollCapture() {
+        onCancelScrollCapture?()
     }
 
     @objc private func handleAnnotateLastCapture() {

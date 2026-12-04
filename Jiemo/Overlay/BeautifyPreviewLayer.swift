@@ -32,7 +32,8 @@ final class BeautifyPreviewLayer: CALayer {
     private let shadowCasterLayer = CAShapeLayer()
     private let shadowMaskLayer = CAShapeLayer()
 
-    /// 原生红黄绿窗口标题栏图层
+    /// 原生红黄绿窗口标题栏容器（使用与卡片相同的连续圆角裁切，保证 20pt 大圆角下不露尖角）
+    private let headerClipLayer = CALayer()
     private let headerLayer = CALayer()
 
     /// 卡片发丝高光边框
@@ -108,9 +109,12 @@ final class BeautifyPreviewLayer: CALayer {
         shadowCasterLayer.shadowOffset = CGSize(width: 0, height: -10)
         shadowHostLayer.addSublayer(shadowCasterLayer)
 
-        // 3. 原生红黄绿标题栏层
+        // 3. 原生红黄绿标题栏层（外层按整张卡片圆角裁切，确保任意圆角大小与导出 100% 一致）
+        headerClipLayer.actions = Self.noAnimations
+        headerClipLayer.masksToBounds = true
+        headerClipLayer.isHidden = true
         headerLayer.actions = Self.noAnimations
-        headerLayer.isHidden = true
+        headerClipLayer.addSublayer(headerLayer)
 
         // 4. 卡片发丝高光边框
         cardBorderLayer.actions = Self.noAnimations
@@ -123,7 +127,7 @@ final class BeautifyPreviewLayer: CALayer {
         outerFrameBorderLayer.strokeColor = NSColor.white.withAlphaComponent(0.32).cgColor
         outerFrameBorderLayer.lineWidth = 1.0
 
-        for sub in [backgroundHostLayer, shadowHostLayer, headerLayer, cardBorderLayer, outerFrameBorderLayer] {
+        for sub in [backgroundHostLayer, shadowHostLayer, headerClipLayer, cardBorderLayer, outerFrameBorderLayer] {
             addSublayer(sub)
         }
     }
@@ -134,7 +138,7 @@ final class BeautifyPreviewLayer: CALayer {
         for sub in [
             backgroundHostLayer, gradientLayer, checkerboardLayer, backgroundMaskLayer,
             shadowHostLayer, shadowCasterLayer, shadowMaskLayer,
-            headerLayer, cardBorderLayer, outerFrameBorderLayer
+            headerClipLayer, headerLayer, cardBorderLayer, outerFrameBorderLayer
         ] {
             sub.contentsScale = scale
         }
@@ -232,25 +236,27 @@ final class BeautifyPreviewLayer: CALayer {
             shadowHostLayer.isHidden = true
         }
 
-        // 3. 原生红黄绿窗口标题栏（贴合卡片顶部）
+        // 3. 原生红黄绿窗口标题栏（贴合卡片顶部，裁切容器与整张卡片完全重合，20pt 大圆角同样严丝合缝）
         let headerH = config.effectiveHeaderHeight
         if headerH > 0 {
-            let headerTopLeft = CGRect(
-                x: cardTopLeft.minX,
-                y: cardTopLeft.minY,
-                width: cardTopLeft.width,
+            headerClipLayer.frame = cardLayerRect
+            headerClipLayer.cornerRadius = radius
+            headerClipLayer.cornerCurve = .continuous
+            headerClipLayer.isHidden = false
+            // 非翻转图层坐标系：卡片顶部在 y = cardLayerRect.height - headerH
+            headerLayer.frame = CGRect(
+                x: 0,
+                y: cardLayerRect.height - headerH,
+                width: cardLayerRect.width,
                 height: headerH
             )
-            let headerLayerRect = toLayerRect(headerTopLeft, containerHeight: containerSize.height)
-            headerLayer.frame = headerLayerRect
-            headerLayer.isHidden = false
             updateHeaderContentsIfNeeded(
-                size: headerLayerRect.size,
+                size: CGSize(width: cardLayerRect.width, height: headerH),
                 isDark: config.darkWindowHeader,
-                cornerRadius: radius
+                cornerRadius: 0
             )
         } else {
-            headerLayer.isHidden = true
+            headerClipLayer.isHidden = true
         }
 
         // 4. 卡片内侧发丝边框（路径内缩半个点，线条完全落在卡片内部，与导出一致，不向外溢出亮边）

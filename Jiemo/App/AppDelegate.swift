@@ -124,6 +124,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onCaptureLastRegion = { [weak coordinator] in
             coordinator?.startLastRegionCapture(waitForMenuDismiss: true)
         }
+        controller.onCaptureScrolling = { [weak coordinator] in
+            coordinator?.startScrollCapture(waitForMenuDismiss: true)
+        }
+        controller.onCancelScrollCapture = { [weak coordinator] in
+            coordinator?.cancelScrollCapture()
+        }
+        controller.isScrollCapturing = { [weak coordinator] in
+            coordinator?.isScrollCapturing ?? false
+        }
         controller.onAnnotateLastCapture = { [weak coordinator] in
             coordinator?.annotateLastCapture()
         }
@@ -168,6 +177,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         KeyboardShortcuts.onKeyDown(for: .captureLastRegion) { [weak coordinator] in
             AppLogger.app.info("全局快捷键触发：重截上次区域")
             coordinator?.startLastRegionCapture()
+        }
+
+        KeyboardShortcuts.onKeyDown(for: .captureScrolling) { [weak coordinator] in
+            AppLogger.app.info("全局快捷键触发：长截图")
+            coordinator?.startScrollCapture()
         }
     }
 

@@ -348,6 +348,12 @@ struct SelectionStateMachine: Equatable, Sendable {
         phase = .exporting
     }
 
+    /// 导出失败后退出导出阶段，恢复到可选区/标注状态
+    mutating func cancelExporting(hasActiveTool: Bool) {
+        guard phase == .exporting, selection != nil else { return }
+        phase = hasActiveTool ? .annotating : .selected
+    }
+
     /// 处理 Esc 按键分级响应
     ///
     /// - Returns: 若返回 `true` 表示应直接关闭整个覆盖层；返回 `false` 表示已消费本次 Esc（回退上一状态）。
@@ -391,16 +397,21 @@ struct SelectionStateMachine: Equatable, Sendable {
 
     // MARK: - 控制点命中检测
 
-    /// 判断点是否命中选区的某个缩放控制点
+    /// 判断点是否命中选区的某个缩放控制点（多个手柄容差重叠时按最近距离命中，避免小选区总偏向左上角）
     func hitTestHandle(at point: CGPoint, tolerance: CGFloat = 8.0) -> SelectionResizeHandle? {
         guard let rect = selection else { return nil }
+        var best: (handle: SelectionResizeHandle, distSq: CGFloat)?
         for handle in SelectionResizeHandle.allCases {
             let center = handle.position(in: rect)
-            if abs(point.x - center.x) <= tolerance && abs(point.y - center.y) <= tolerance {
-                return handle
+            let dx = point.x - center.x
+            let dy = point.y - center.y
+            guard abs(dx) <= tolerance && abs(dy) <= tolerance else { continue }
+            let distSq = dx * dx + dy * dy
+            if best == nil || distSq < best!.distSq {
+                best = (handle, distSq)
             }
         }
-        return nil
+        return best?.handle
     }
 
     // MARK: - 内部缩放几何计算

@@ -156,22 +156,26 @@ struct PermissionGuideView: View {
 
     // MARK: - 操作
 
-    /// 首次点击触发系统授权请求（同时把 App 登记进系统设置列表），之后直接打开设置页
+    /// 首次点击触发系统授权请求（同时把 App 登记进系统设置列表）；若系统未自动弹窗则直接打开设置页，确保一点即达
     private func openSettings() {
         if didRequest {
             PermissionService.openScreenRecordingSettings()
         } else {
             didRequest = true
-            PermissionService.requestScreenCapturePermission()
+            let granted = PermissionService.requestScreenCapturePermission()
+            if !granted {
+                PermissionService.openScreenRecordingSettings()
+            }
         }
     }
 
     private func resetAuthorization() {
-        PermissionService.resetScreenCapturePermission()
         didRequest = true
         didReset = true
-        PermissionService.openScreenRecordingSettings()
-        refreshStatus()
+        PermissionService.resetScreenCapturePermission {
+            PermissionService.openScreenRecordingSettings()
+            refreshStatus()
+        }
     }
 
     private func refreshStatus() {

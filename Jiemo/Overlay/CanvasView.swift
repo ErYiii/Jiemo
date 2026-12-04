@@ -25,8 +25,14 @@ final class CanvasView: NSView {
     var onPointerEnteredScreen: (() -> Void)?
     var onSelectionActivated: (() -> Void)?
     var onConfirmExport: ((AnnotationDocument) -> Void)?
+    /// 显式复制（⌘C）：即使偏好设为「仅保存到文件」，按 ⌘C 仍应复制到剪贴板
+    var onCopyExport: ((AnnotationDocument) -> Void)?
     var onSaveExport: ((AnnotationDocument) -> Void)?
     var onPinExport: ((AnnotationDocument) -> Void)?
+    /// 长截图回调：设置后工具条才出现长截图按钮
+    var onLongCaptureExport: ((AnnotationDocument) -> Void)? {
+        didSet { editorState.canLongCapture = onLongCaptureExport != nil }
+    }
     var onCancelAll: (() -> Void)?
 
     // MARK: - 核心状态与依赖
@@ -36,9 +42,27 @@ final class CanvasView: NSView {
     let editorState: EditorState
     /// 是否强制进入原地标注模式（例如由「区域截图并标注」快捷键或二次标注触发）
     let forceAnnotateInPlace: Bool
+    /// 由「长截图」快捷键发起：框选松手（或回车）直接进入长截图
+    let launchesScrollCapture: Bool
+    /// 文档模式（长图编辑窗口）：画布放在滚动视图里，选区固定为整张图。
+    /// 不能重新框选、拖动或缩放选区；滚轮用来滚动（⌥ + 滚轮调参数）；工具条停靠在可见区域内；没有放大镜
+    let isDocumentMode: Bool
 
     /// 下层底座（底图 + 遮罩 + macOS 外观预览 + 悬停描边），由 OverlayController 组装注入
     weak var backdrop: OverlayBackdropView?
+    /// 外部悬浮工具条容器（长图标注窗口注入）：工具条直接悬浮停靠在窗口底部，滚动零抖动且不被窄图裁切
+    ///
+    /// 文档模式一创建就有选区，初始化时工具条已经挂在画布上；容器是之后才注入的，
+    /// 这里把已挂载的工具条迁过去，否则它会留在画布里、随长图一起滚出窗口
+    weak var externalToolbarContainer: NSView? {
+        didSet {
+            guard let container = externalToolbarContainer,
+                  let hosting = toolbarHostingView,
+                  hosting.superview !== container else { return }
+            hosting.removeFromSuperview()
+            container.addSubview(hosting)
+        }
+    }
 
     /// 选区边框 / 控制点 / 尺寸与窗口标签（GPU 图层，作为第 0 个子图层）
     private let chromeLayer = SelectionChromeLayer()
@@ -63,11 +87,15 @@ final class CanvasView: NSView {
     private var toolbarHostingView: NSHostingView<SelectionToolbarView>?
     private var activeTextEditor: InlineTextEditor?
     private var editingExistingTextID: UUID?
+    /// 工具条外层为阴影预留的额外内边距补偿（SelectionToolbarView.padding(14) 相对原 4pt 多出 10pt）
+    private static let toolbarShadowCompensation: CGFloat = 10.0
 
     private var lastPointerTopLeft: CGPoint = .zero
     private var isPointerInside: Bool = false
     private var isSpaceKeyPressed: Bool = false
     private var isCommandKeyPressed: Bool = false
+    /// 文档模式按住空格拖动手型平移的起点（窗口坐标与 clipView 初始偏移）
+    private var documentPanStart: (mouseInWindow: CGPoint, clipOrigin: CGPoint)?
     private var trackingAreaRef: NSTrackingArea?
 
     /// 滚轮调参或快捷反馈时的轻量微型提示文案（如“粗细 4.5 pt”）
@@ -82,9 +110,36 @@ final class CanvasView: NSView {
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    /// 文档模式在普通窗口里：窗口不在前台时，第一下点击也直接开始画，不只是激活窗口
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { isDocumentMode || super.acceptsFirstMouse(for: event) }
 
     var currentDocument: AnnotationDocument {
         undoStack.current
+    }
+
+    /// 是否已进入导出阶段（用于防止长图标注窗口在异步导出期间重复触发关闭或导出）
+    var isExporting: Bool {
+        stateMachine.phase == .exporting
+    }
+
+    /// 提交当前未结束的内联文字编辑（关闭长图窗口前调用，避免刚打好的文字漏算进脏检查）
+    func commitPendingEdits() {
+        commitActiveTextEditorIfNeeded()
+    }
+
+    /// 导出/贴图失败时退出 `.exporting` 阶段，保留画布与标注
+    func cancelExporting() {
+        stateMachine.cancelExporting(hasActiveTool: editorState.activeTool != nil)
+        refreshToolbarVisibilityAndPosition()
+        invalidateCanvas()
+    }
+
+    /// 窗口失焦时复位临时按键与拖拽状态，并提交活跃文字输入
+    func resetTransientInputState() {
+        isSpaceKeyPressed = false
+        documentPanStart = nil
+        commitActiveTextEditorIfNeeded()
+        updateCursorForCurrentPoint()
     }
 
     // MARK: - 初始化
@@ -94,12 +149,16 @@ final class CanvasView: NSView {
         preferences: PreferencesStore,
         initialSelection: CGRect? = nil,
         initialDocument: AnnotationDocument? = nil,
-        forceAnnotateInPlace: Bool = false
+        forceAnnotateInPlace: Bool = false,
+        launchesScrollCapture: Bool = false,
+        documentMode: Bool = false
     ) {
         self.snapshot = snapshot
         self.preferences = preferences
-        self.forceAnnotateInPlace = forceAnnotateInPlace
-        self.isMagnifierEnabled = preferences.showMagnifier
+        self.forceAnnotateInPlace = forceAnnotateInPlace || documentMode
+        self.launchesScrollCapture = launchesScrollCapture
+        self.isDocumentMode = documentMode
+        self.isMagnifierEnabled = documentMode ? false : preferences.showMagnifier
 
         let defaultStyle = AnnotationStyle(
             color: AnnotationColor(hex: preferences.defaultColorHex),
@@ -134,6 +193,7 @@ final class CanvasView: NSView {
         self.undoStack = UndoStack(initial: startingDoc)
 
         super.init(frame: localBounds)
+        editorState.canBeautify = !documentMode
 
         wantsLayer = true
         layer?.masksToBounds = true
@@ -157,6 +217,70 @@ final class CanvasView: NSView {
         chromeLayer.applyContentsScale(snapshot.backingScaleFactor)
         // 插在第 0 位：盖在标注（本视图 draw 内容）之上，低于工具条、放大镜等子视图
         layer?.insertSublayer(chromeLayer, at: 0)
+        setupScrollModeBadgeIfNeeded()
+    }
+
+    // MARK: - 长截图模式提示
+
+    /// 由长截图快捷键打开时，屏幕顶部中央显示一枚 HUD 胶囊，说明当前是长截图模式；开始框选后淡出
+    private var scrollModeBadge: NSView?
+    private var isScrollModeBadgeVisible = true
+
+    private func setupScrollModeBadgeIfNeeded() {
+        guard launchesScrollCapture else { return }
+        let effect = PassthroughEffectView()
+        effect.material = .hudWindow
+        effect.blendingMode = .withinWindow
+        effect.state = .active
+        effect.appearance = NSAppearance(named: .vibrantDark)
+        effect.wantsLayer = true
+
+        let icon = NSImageView(image: NSImage(
+            systemSymbolName: "rectangle.expand.vertical",
+            accessibilityDescription: nil
+        ) ?? NSImage())
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        icon.contentTintColor = .controlAccentColor
+        let title = NSTextField(labelWithString: "长截图")
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.textColor = .white
+        let detail = NSTextField(labelWithString: "框选要滚动的区域，松手开始")
+        detail.font = .systemFont(ofSize: 13)
+        detail.textColor = NSColor.white.withAlphaComponent(0.72)
+        let stack = NSStackView(views: [icon, title, detail])
+        stack.spacing = 7
+        stack.edgeInsets = NSEdgeInsets(top: 7, left: 14, bottom: 7, right: 16)
+        let size = stack.fittingSize
+        stack.frame = CGRect(origin: .zero, size: size)
+        effect.addSubview(stack)
+
+        // 放在菜单栏下方一点；所有屏都显示，用户在哪块屏框选都能看到
+        let menuBarInset: CGFloat = 44
+        effect.frame = CGRect(
+            x: ((bounds.width - size.width) / 2).rounded(),
+            y: menuBarInset,
+            width: size.width,
+            height: size.height
+        )
+        effect.layer?.cornerRadius = size.height / 2
+        effect.layer?.cornerCurve = .continuous
+        effect.layer?.masksToBounds = true
+        // 深色背景上也看得清边缘
+        effect.layer?.borderWidth = 0.5
+        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        addSubview(effect)
+        scrollModeBadge = effect
+    }
+
+    private func updateScrollModeBadge() {
+        guard let badge = scrollModeBadge else { return }
+        let shouldShow = stateMachine.phase == .idle
+        guard shouldShow != isScrollModeBadgeVisible else { return }
+        isScrollModeBadgeVisible = shouldShow
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            badge.animator().alphaValue = shouldShow ? 1 : 0
+        }
     }
 
     private func ensureMagnifierMounted() -> MagnifierView {
@@ -181,7 +305,11 @@ final class CanvasView: NSView {
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         hosting.isHidden = true
-        addSubview(hosting)
+        if let container = externalToolbarContainer {
+            container.addSubview(hosting)
+        } else {
+            addSubview(hosting)
+        }
         toolbarHostingView = hosting
     }
 
@@ -202,10 +330,10 @@ final class CanvasView: NSView {
             guard let self else { return }
             if let textEditor = self.activeTextEditor {
                 textEditor.applyStyle(newStyle)
-                // 点击工具条修改颜色/字号后立即把输入焦点还给文字框，避免打字中断
+                // 点击工具条修改颜色/字号后立即把输入焦点还给文字框，避免打字中断；
+                // 此时绝不写入 undoStack（等待回车确认时一次性入栈，Esc 取消可完整还原旧样式）
                 self.window?.makeFirstResponder(textEditor)
-            }
-            if let selectedID = self.selectedAnnotationID {
+            } else if let selectedID = self.selectedAnnotationID {
                 var doc = self.undoStack.current
                 if let index = doc.items.firstIndex(where: { $0.id == selectedID }) {
                     var updated = doc.items[index]
@@ -213,7 +341,25 @@ final class CanvasView: NSView {
                     let key = Self.isContinuousStyleChange(from: updated.style, to: newStyle)
                         ? self.coalescingKey(kind: "style", id: selectedID)
                         : nil
+                    let fontChanged = abs(updated.style.fontSize - newStyle.fontSize) > 0.1
                     updated.style = newStyle
+                    // 选中文字标注调整字号时，用 CoreText 同步重算包围盒，避免字号变大被原小框裁切
+                    if updated.kind == .text, fontChanged, let text = updated.text, !text.isEmpty,
+                       let selection = self.stateMachine.selection {
+                        let maxW = max(60, selection.width - updated.frame.minX - 8)
+                        let measured = AnnotationRenderer.measureTextSize(
+                            text: text,
+                            fontSize: newStyle.fontSize,
+                            maxWidth: maxW
+                        )
+                        updated.frame = CGRect(
+                            origin: updated.frame.origin,
+                            size: CGSize(
+                                width: max(measured.width, min(updated.frame.width, maxW)),
+                                height: measured.height
+                            )
+                        )
+                    }
                     doc.items[index] = updated
                     self.undoStack.record(doc, coalescingKey: key)
                     self.syncUndoRedoState()
@@ -222,15 +368,18 @@ final class CanvasView: NSView {
             }
             // 打码模式切换（马赛克/模糊 ↔ 安全遮挡）会动态增减强度滑块，同步更新工具条外框防裁剪
             self.refreshToolbarVisibilityAndPosition()
+            self.scheduleToolbarRelayout()
         }
 
         editorState.onBeautifyUpdated = { [weak self] newBeautify in
             guard let self else { return }
+            self.commitActiveTextEditorIfNeeded()
             var doc = self.undoStack.current
             doc.beautify = newBeautify
             self.undoStack.record(doc)
             self.syncUndoRedoState()
             self.refreshToolbarVisibilityAndPosition()
+            self.scheduleToolbarRelayout()
             self.invalidateCanvas()
         }
 
@@ -245,7 +394,10 @@ final class CanvasView: NSView {
         }
 
         editorState.onPanelVisibilityChanged = { [weak self] in
-            self?.refreshToolbarVisibilityAndPosition()
+            guard let self else { return }
+            self.commitActiveTextEditorIfNeeded()
+            self.refreshToolbarVisibilityAndPosition()
+            self.scheduleToolbarRelayout()
         }
 
         editorState.onUndo = { [weak self] in self?.performUndo() }
@@ -254,6 +406,7 @@ final class CanvasView: NSView {
         editorState.onSave = { [weak self] in self?.triggerSave() }
         editorState.onCancel = { [weak self] in self?.onCancelAll?() }
         editorState.onConfirm = { [weak self] in self?.triggerConfirm() }
+        editorState.onLongCapture = { [weak self] in self?.triggerLongCapture() }
     }
 
     /// 覆盖层刚展示时立即同步当前鼠标位置，首帧即呈现窗口悬停高亮、对齐十字线与放大镜
@@ -306,8 +459,10 @@ final class CanvasView: NSView {
         onPointerEnteredScreen = nil
         onSelectionActivated = nil
         onConfirmExport = nil
+        onCopyExport = nil
         onSaveExport = nil
         onPinExport = nil
+        onLongCaptureExport = nil
         onCancelAll = nil
     }
 
@@ -357,10 +512,22 @@ final class CanvasView: NSView {
         handlePointerMoved(to: pt)
     }
 
+    /// 判断画布局部点是否落在直接挂载于本画布的工具条可见主体内（排除外部悬浮容器坐标错位与透明阴影区）
+    private func isPointInOwnToolbar(_ point: CGPoint) -> Bool {
+        guard let toolbar = toolbarHostingView,
+              !toolbar.isHidden,
+              toolbar.superview === self else { return false }
+        let hitRect = toolbar.frame.insetBy(
+            dx: Self.toolbarShadowCompensation,
+            dy: Self.toolbarShadowCompensation
+        )
+        return hitRect.contains(point)
+    }
+
     private func handlePointerMoved(to point: CGPoint) {
         lastPointerTopLeft = point
 
-        if let toolbar = toolbarHostingView, !toolbar.isHidden, toolbar.frame.contains(point) {
+        if isPointInOwnToolbar(point) {
             magnifierView?.isHidden = true
             NSCursor.arrow.set()
             return
@@ -385,6 +552,14 @@ final class CanvasView: NSView {
     override func scrollWheel(with event: NSEvent) {
         guard stateMachine.selection != nil, activeTextEditor == nil else {
             super.scrollWheel(with: event)
+            return
+        }
+        // 文档模式：滚轮交给外层滚动视图滚动长图，按住 ⌥ 才调参数
+        if isDocumentMode, !event.modifierFlags.contains(.option) {
+            super.scrollWheel(with: event)
+            if externalToolbarContainer == nil {
+                refreshToolbarVisibilityAndPosition()
+            }
             return
         }
 
@@ -423,7 +598,7 @@ final class CanvasView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         lastPointerTopLeft = point
 
-        if let toolbar = toolbarHostingView, !toolbar.isHidden, toolbar.frame.contains(point) {
+        if isPointInOwnToolbar(point) {
             super.mouseDown(with: event)
             return
         }
@@ -437,10 +612,22 @@ final class CanvasView: NSView {
             return
         }
 
+        // 多屏切换框选时确保当前屏幕面板立即成为 keyWindow，防止快捷键继续发往旧屏
+        if let window, !window.isKeyWindow {
+            window.makeKey()
+        }
         window?.makeFirstResponder(self)
+
+        // 文档模式按住空格：进入手型抓手平移长图
+        if isDocumentMode, isSpaceKeyPressed, let scrollView = enclosingScrollView {
+            documentPanStart = (event.locationInWindow, scrollView.contentView.bounds.origin)
+            NSCursor.closedHand.set()
+            return
+        }
 
         switch stateMachine.phase {
         case .idle:
+            isSpaceKeyPressed = false
             onSelectionActivated?()
             stateMachine.beginSelection(at: point)
             updateMagnifier(at: point, visible: isMagnifierEnabled)
@@ -467,8 +654,8 @@ final class CanvasView: NSView {
             return
         }
 
-        // 2. 响应选区的 8 个缩放手柄（随时微调选区边界）
-        if let selectionHandle = stateMachine.hitTestHandle(at: point) {
+        // 2. 响应选区的 8 个缩放手柄（随时微调选区边界）；文档模式选区固定
+        if !isDocumentMode, let selectionHandle = stateMachine.hitTestHandle(at: point) {
             stateMachine.beginResizingSelection(handle: selectionHandle, at: point)
             updateMagnifier(at: point, visible: isMagnifierEnabled)
             refreshToolbarVisibilityAndPosition()
@@ -521,12 +708,18 @@ final class CanvasView: NSView {
                 return
             }
 
-            if event.clickCount == 2 {
+            // 文档模式禁止双击空白直接导出关闭，防止双击编辑文字点偏 2px 意外关闭整个长图窗口
+            if !isDocumentMode, event.clickCount == 2 {
                 triggerConfirm()
                 return
             }
 
             selectAnnotation(nil)
+            guard !isDocumentMode else {
+                // 文档模式：点空白处只取消选中，选区不能拖动
+                invalidateCanvas()
+                return
+            }
             stateMachine.beginMovingSelection(at: point)
             NSCursor.closedHand.set()
             refreshToolbarVisibilityAndPosition()
@@ -535,7 +728,7 @@ final class CanvasView: NSView {
         }
 
         // 5. 点击选区外部空白处：无标注且未激活绘制工具时可直接重拉新选区；否则仅取消当前选中防误毁选区
-        if undoStack.current.items.isEmpty && editorState.activeTool == nil {
+        if !isDocumentMode, undoStack.current.items.isEmpty && editorState.activeTool == nil {
             selectAnnotation(nil)
             stateMachine.beginSelection(at: point)
             updateMagnifier(at: point, visible: isMagnifierEnabled)
@@ -548,6 +741,23 @@ final class CanvasView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let pan = documentPanStart, let scrollView = enclosingScrollView {
+            let dx = event.locationInWindow.x - pan.mouseInWindow.x
+            // 窗口坐标 y 向上，flipped 文档视图 y 向下：向上拖内容应向下滚动（origin.y 增大）
+            let dy = event.locationInWindow.y - pan.mouseInWindow.y
+            let docSize = scrollView.documentView?.frame.size ?? bounds.size
+            let clipSize = scrollView.contentView.bounds.size
+            let maxX = max(0, docSize.width - clipSize.width)
+            let maxY = max(0, docSize.height - clipSize.height)
+            let target = CGPoint(
+                x: min(max(0, pan.clipOrigin.x - dx), maxX),
+                y: min(max(0, pan.clipOrigin.y + dy), maxY)
+            )
+            scrollView.contentView.scroll(to: target)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            return
+        }
+
         let point = convert(event.locationInWindow, from: nil)
         lastPointerTopLeft = point
         let shiftPressed = event.modifierFlags.contains(.shift)
@@ -625,12 +835,19 @@ final class CanvasView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if documentPanStart != nil {
+            documentPanStart = nil
+            updateCursorForCurrentPoint()
+            return
+        }
+
         let point = convert(event.locationInWindow, from: nil)
         lastPointerTopLeft = point
 
         if stateMachine.dragMode != .none {
+            let dragBefore = stateMachine.dragMode
             let wasCreating: Bool
-            if case .creating = stateMachine.dragMode {
+            if case .creating = dragBefore {
                 wasCreating = true
             } else {
                 wasCreating = false
@@ -642,10 +859,25 @@ final class CanvasView: NSView {
                 windows: snapshot.windows,
                 ignoreWindowSnap: flags.contains(.command)
             )
+            isSpaceKeyPressed = false
             if let sel = stateMachine.selection {
-                var doc = undoStack.current
-                doc.updateSelection(sel)
-                undoStack.replaceCurrentWithoutRecording(doc)
+                // 移动或缩放已有选区结束后记入撤销栈，按 ⌘Z 回到原选区而不是误删上一步标注
+                switch dragBefore {
+                case .moving(let initialRect, _), .resizing(_, let initialRect, _):
+                    if initialRect != sel {
+                        var beforeDoc = undoStack.current
+                        beforeDoc.updateSelection(initialRect)
+                        undoStack.replaceCurrentWithoutRecording(beforeDoc)
+                        var afterDoc = beforeDoc
+                        afterDoc.updateSelection(sel)
+                        undoStack.record(afterDoc)
+                        syncUndoRedoState()
+                    }
+                case .creating, .none:
+                    var doc = undoStack.current
+                    doc.updateSelection(sel)
+                    undoStack.replaceCurrentWithoutRecording(doc)
+                }
             }
             updateMagnifier(at: point, visible: false)
 
@@ -653,6 +885,11 @@ final class CanvasView: NSView {
             // 1. 极速复制模式下，首次框选/单击吸附松手即立刻复制（按住 ⌥ 松手或强制标注模式可留下来原地标注）；
             // 2. 原地标注模式下，框选松手弹出工具条（按住 ⌘ 松手可跳过工具条直接复制）。
             if wasCreating, stateMachine.phase == .selected, stateMachine.selection != nil {
+                // 长截图快捷键发起的框选：松手直接开始滚动拼接
+                if launchesScrollCapture, onLongCaptureExport != nil {
+                    triggerLongCapture()
+                    return
+                }
                 let effectiveQuickCopy = !forceAnnotateInPlace && preferences.workflowMode == .quickCopy
                 let shouldAutoConfirm: Bool
                 if effectiveQuickCopy {
@@ -676,8 +913,22 @@ final class CanvasView: NSView {
         case .none:
             return
 
-        case .drawing(let kind, _, let draft):
+        case .drawing(let kind, let start, var draft):
             annotationInteraction = .none
+            // 画笔 / 高亮笔松手时补入最终落点，防止快速收笔少一截尾巴
+            if (kind == .pen || kind == .highlight), let selection = stateMachine.selection {
+                let clamped = GeometryHelpers.clampPoint(point, inside: selection)
+                let endInSelection = CoordinateSpace.displayTopLeftToSelection(clamped, selectionTopLeft: selection)
+                if let last = draft.points.last, GeometryHelpers.distance(last, endInSelection) > 0.5 {
+                    let shiftPressed = event.modifierFlags.contains(.shift)
+                    if kind == .highlight && shiftPressed {
+                        updateDraft(&draft, kind: kind, start: start, current: endInSelection, shiftPressed: true)
+                    } else {
+                        draft.points.append(endInSelection)
+                        draft.frame = GeometryHelpers.boundingBox(of: draft.points)
+                    }
+                }
+            }
             if isDraftValid(draft, kind: kind) {
                 var doc = undoStack.current
                 doc.append(draft)
@@ -715,6 +966,12 @@ final class CanvasView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        // 文档模式独立窗口与工具条区域不响应右键退出，防止误触关闭窗口或丢失标注
+        let point = convert(event.locationInWindow, from: nil)
+        if isDocumentMode || isPointInOwnToolbar(point) {
+            super.rightMouseDown(with: event)
+            return
+        }
         handleEscapeAction()
     }
 
@@ -841,20 +1098,25 @@ final class CanvasView: NSView {
         editingExistingTextID = nil
 
         let displayPoint = CoordinateSpace.selectionToDisplayTopLeft(pointInSelection, selectionTopLeft: selection)
-        let clampedX = min(displayPoint.x, max(selection.minX + 4, selection.maxX - 118))
-        let clampedY = min(displayPoint.y, max(selection.minY + 4, selection.maxY - 36))
-        let initialFrame = CGRect(x: clampedX, y: clampedY, width: 110, height: 34)
+        // 按当前字号预留足够高度，避免 32pt 等大字号在选区底边被直接裁切
+        let estimatedHeight = max(36, ceil(editorState.style.fontSize * 1.45) + 16)
+        let estimatedWidth = min(118, max(56, selection.width - 8))
+        let clampedX = min(displayPoint.x, max(selection.minX + 4, selection.maxX - estimatedWidth))
+        let clampedY = min(displayPoint.y, max(selection.minY + 4, selection.maxY - estimatedHeight))
+        let initialFrame = CGRect(x: clampedX, y: clampedY, width: max(56, estimatedWidth - 8), height: estimatedHeight)
 
         mountTextEditor(frame: initialFrame, style: editorState.style, initialText: "")
     }
 
     private func beginEditingExistingText(_ annotation: Annotation) {
         guard let selection = stateMachine.selection else { return }
+        // 编辑已有文字时先清除选中态，防止编辑期间点工具条改色/字号直接覆写 undoStack 破坏 Esc 还原
+        selectedAnnotationID = nil
         editingExistingTextID = annotation.id
         editorState.syncSelectedAnnotation(annotation)
 
         let displayFrame = CoordinateSpace.selectionRectToDisplayTopLeft(
-            annotation.frame.insetBy(dx: -6, dy: -5),
+            annotation.frame.insetBy(dx: -InlineTextEditor.horizontalInset, dy: -InlineTextEditor.verticalInset),
             selectionTopLeft: selection
         )
         mountTextEditor(frame: displayFrame, style: annotation.style, initialText: annotation.text ?? "")
@@ -913,9 +1175,21 @@ final class CanvasView: NSView {
             return
         }
 
-        let localFrame = CoordinateSpace.displayTopLeftRectToSelection(
-            displayFrame.insetBy(dx: 6, dy: 5),
+        let rawLocalFrame = CoordinateSpace.displayTopLeftRectToSelection(
+            displayFrame.insetBy(dx: InlineTextEditor.horizontalInset, dy: InlineTextEditor.verticalInset),
             selectionTopLeft: selection
+        )
+        let coreTextSize = AnnotationRenderer.measureTextSize(
+            text: text,
+            fontSize: editorState.style.fontSize,
+            maxWidth: max(24, rawLocalFrame.width)
+        )
+        let localFrame = CGRect(
+            origin: rawLocalFrame.origin,
+            size: CGSize(
+                width: max(rawLocalFrame.width, coreTextSize.width),
+                height: max(rawLocalFrame.height, coreTextSize.height)
+            )
         )
 
         if let existingID = editingExistingTextID,
@@ -965,7 +1239,9 @@ final class CanvasView: NSView {
     // MARK: - 键盘交互（全套高效快捷键）
 
     override func keyDown(with event: NSEvent) {
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let rawModifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // 只保留真正参与快捷键判定的修饰键，避免开启 Caps Lock 或使用小键盘数字键时所有单键快捷键失效
+        let modifiers = rawModifiers.intersection([.command, .option, .control, .shift])
 
         // 1. Esc 分级退出
         if event.keyCode == 53 {
@@ -973,9 +1249,20 @@ final class CanvasView: NSView {
             return
         }
 
-        // 2. 空格按住：框选过程中实时平移选区锚点
+        // 已交给导出 / 长截图（长截图准备阶段覆盖层还在）：除 Esc 外一律忽略，
+        // 否则回车、⌘C 等会把冻结画面再导出一次，而长截图会话还在后台运行
+        if stateMachine.phase == .exporting {
+            return
+        }
+
+        // 2. 空格按住：框选过程中实时平移选区锚点；文档模式下切换为抓手平移长图
         if event.keyCode == 49 {
-            isSpaceKeyPressed = true
+            if !isSpaceKeyPressed {
+                isSpaceKeyPressed = true
+                if isDocumentMode {
+                    updateCursorForCurrentPoint()
+                }
+            }
             return
         }
 
@@ -1001,21 +1288,33 @@ final class CanvasView: NSView {
             return
         }
 
-        // 6. 方向键：选中标注时微调标注位置；否则微调选区（Option+方向键微调选区宽高）
+        // 6. 方向键：选中标注时微调标注位置；文档模式未选中标注时滚动长图；覆盖层模式微调选区
         if let direction = arrowDirection(for: event.keyCode), stateMachine.selection != nil {
             let step: CGFloat = modifiers.contains(.shift) ? 10.0 : 1.0
             if let selectedID = selectedAnnotationID {
                 nudgeSelectedAnnotation(id: selectedID, direction: direction, step: step)
                 return
             }
+            if isDocumentMode {
+                let scrollStep: CGFloat = modifiers.contains(.shift) ? 180.0 : 64.0
+                switch direction {
+                case .up: scrollDocument(dx: 0, dy: -scrollStep)
+                case .down: scrollDocument(dx: 0, dy: scrollStep)
+                case .left: scrollDocument(dx: -scrollStep, dy: 0)
+                case .right: scrollDocument(dx: scrollStep, dy: 0)
+                }
+                return
+            }
             if modifiers.contains(.option) {
                 resizeSelectionByArrow(direction: direction, step: step)
             } else {
+                let before = stateMachine.selection
                 stateMachine.nudgeSelection(direction: direction, step: step)
-                if let sel = stateMachine.selection {
+                if let sel = stateMachine.selection, sel != before {
                     var doc = undoStack.current
                     doc.updateSelection(sel)
-                    undoStack.replaceCurrentWithoutRecording(doc)
+                    undoStack.record(doc, coalescingKey: coalescingKey(kind: "sel-nudge", id: Self.selectionCoalescingID))
+                    syncUndoRedoState()
                 }
             }
             refreshToolbarVisibilityAndPosition()
@@ -1023,12 +1322,26 @@ final class CanvasView: NSView {
             return
         }
 
-        // 7. Command 组合键：⌘A 全屏选区 / ⌘D 复制标注 / ⌘Z 撤销 / ⇧⌘Z 重做 / ⌘C 复制 / ⌘S 保存 / ⌘. 退出
+        // 文档模式翻页键（PageUp / PageDown / Home / End）
+        if isDocumentMode, modifiers.isDisjoint(with: [.command, .option, .control]) {
+            let page = max(60, (enclosingScrollView?.contentView.bounds.height ?? 400) - 64)
+            switch event.keyCode {
+            case 116: scrollDocument(dx: 0, dy: -page); return                    // PageUp
+            case 121: scrollDocument(dx: 0, dy: page); return                     // PageDown
+            case 115: scrollDocument(dx: 0, dy: -.greatestFiniteMagnitude); return // Home
+            case 119: scrollDocument(dx: 0, dy: .greatestFiniteMagnitude); return  // End
+            default: break
+            }
+        }
+
+        // 7. Command 组合键：⌘A 全屏选区 / ⌘D 复制标注 / ⌘Z 撤销 / ⇧⌘Z 重做 / ⌘C 复制 / ⌘S 保存 / ⌘P 贴图 / ⌘L 长截图 / ⌘. 退出
         if modifiers.contains(.command) {
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
             switch chars {
             case "a":
-                selectFullScreen()
+                if !isDocumentMode {
+                    selectFullScreen()
+                }
                 return
             case "d":
                 if let selectedID = selectedAnnotationID {
@@ -1044,7 +1357,7 @@ final class CanvasView: NSView {
                 return
             case "c":
                 if stateMachine.selection != nil {
-                    triggerConfirm()
+                    triggerCopy()
                     return
                 }
             case "s":
@@ -1055,6 +1368,36 @@ final class CanvasView: NSView {
             case "p":
                 if stateMachine.selection != nil {
                     triggerPin()
+                    return
+                }
+            case "l":
+                if stateMachine.selection != nil, onLongCaptureExport != nil {
+                    triggerLongCapture()
+                    return
+                }
+            case "w":
+                if isDocumentMode {
+                    onCancelAll?()
+                    return
+                }
+            case "=", "+":
+                if isDocumentMode, let scrollView = enclosingScrollView {
+                    let next = min(scrollView.maxMagnification, scrollView.magnification * 1.2)
+                    scrollView.animator().magnification = next
+                    showParameterOverlay("缩放 \(Int((next * 100).rounded()))%")
+                    return
+                }
+            case "-":
+                if isDocumentMode, let scrollView = enclosingScrollView {
+                    let next = max(scrollView.minMagnification, scrollView.magnification / 1.2)
+                    scrollView.animator().magnification = next
+                    showParameterOverlay("缩放 \(Int((next * 100).rounded()))%")
+                    return
+                }
+            case "0":
+                if isDocumentMode, let scrollView = enclosingScrollView {
+                    scrollView.animator().magnification = 1.0
+                    showParameterOverlay("缩放 100%")
                     return
                 }
             case ".":
@@ -1201,9 +1544,40 @@ final class CanvasView: NSView {
     override func keyUp(with event: NSEvent) {
         if event.keyCode == 49 {
             isSpaceKeyPressed = false
+            documentPanStart = nil
+            if isDocumentMode {
+                updateCursorForCurrentPoint()
+            }
             return
         }
         super.keyUp(with: event)
+    }
+
+    /// 文档模式下平滑滚动外层滚动视图（用于方向键、翻页键与 Home/End）
+    private func scrollDocument(dx: CGFloat, dy: CGFloat) {
+        guard let scrollView = enclosingScrollView else { return }
+        let clip = scrollView.contentView
+        let docSize = scrollView.documentView?.frame.size ?? bounds.size
+        let maxX = max(0, docSize.width - clip.bounds.width)
+        let maxY = max(0, docSize.height - clip.bounds.height)
+        let nextX: CGFloat
+        if dx == .greatestFiniteMagnitude {
+            nextX = maxX
+        } else if dx == -.greatestFiniteMagnitude {
+            nextX = 0
+        } else {
+            nextX = min(max(0, clip.bounds.origin.x + dx), maxX)
+        }
+        let nextY: CGFloat
+        if dy == .greatestFiniteMagnitude {
+            nextY = maxY
+        } else if dy == -.greatestFiniteMagnitude {
+            nextY = 0
+        } else {
+            nextY = min(max(0, clip.bounds.origin.y + dy), maxY)
+        }
+        clip.scroll(to: CGPoint(x: nextX, y: nextY))
+        scrollView.reflectScrolledClipView(clip)
     }
 
     private func arrowDirection(for keyCode: UInt16) -> ArrowDirection? {
@@ -1238,10 +1612,15 @@ final class CanvasView: NSView {
         }
         let clipped = GeometryHelpers.clipRect(updated, to: bounds)
         stateMachine.updateSelectionPreservingPhase(clipped)
-        var doc = undoStack.current
-        doc.updateSelection(clipped)
-        undoStack.replaceCurrentWithoutRecording(doc)
+        if clipped != current {
+            var doc = undoStack.current
+            doc.updateSelection(clipped)
+            undoStack.record(doc, coalescingKey: coalescingKey(kind: "sel-resize", id: Self.selectionCoalescingID))
+            syncUndoRedoState()
+        }
     }
+
+    private static let selectionCoalescingID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
     private func nudgeSelectedAnnotation(id: UUID, direction: ArrowDirection, step: CGFloat) {
         var doc = undoStack.current
@@ -1306,12 +1685,22 @@ final class CanvasView: NSView {
         } else {
             selectAnnotation(reverse ? items.last?.id : items.first?.id)
         }
+        // 文档模式下 Tab 选中了视口外的标注时自动滚入视野，避免盲编
+        if isDocumentMode,
+           let targetID = selectedAnnotationID,
+           let target = items.first(where: { $0.id == targetID }),
+           let selection = stateMachine.selection {
+            let targetRect = CoordinateSpace.selectionRectToDisplayTopLeft(target.effectiveBounds, selectionTopLeft: selection)
+            scrollToVisible(targetRect.insetBy(dx: -48, dy: -64))
+        }
         invalidateCanvas()
     }
 
     // MARK: - 动作响应
 
     func handleEscapeAction() {
+        isSpaceKeyPressed = false
+        documentPanStart = nil
         if activeTextEditor != nil {
             cancelTextEditing()
             return
@@ -1428,6 +1817,10 @@ final class CanvasView: NSView {
     }
 
     private func triggerConfirm() {
+        if launchesScrollCapture, onLongCaptureExport != nil {
+            triggerLongCapture()
+            return
+        }
         commitActiveTextEditorIfNeeded()
         guard let selection = stateMachine.selection else { return }
         var finalDoc = undoStack.current
@@ -1435,6 +1828,25 @@ final class CanvasView: NSView {
         finalDoc.beautify = editorState.beautify
         stateMachine.beginExporting()
         onConfirmExport?(finalDoc)
+    }
+
+    /// 显式按 ⌘C 复制：优先走独立复制回调，无独立回调时回退到默认确认
+    private func triggerCopy() {
+        if launchesScrollCapture, onLongCaptureExport != nil {
+            triggerLongCapture()
+            return
+        }
+        commitActiveTextEditorIfNeeded()
+        guard let selection = stateMachine.selection else { return }
+        var finalDoc = undoStack.current
+        finalDoc.selection = selection
+        finalDoc.beautify = editorState.beautify
+        stateMachine.beginExporting()
+        if let onCopyExport {
+            onCopyExport(finalDoc)
+        } else {
+            onConfirmExport?(finalDoc)
+        }
     }
 
     private func triggerSave() {
@@ -1457,6 +1869,23 @@ final class CanvasView: NSView {
         onPinExport?(finalDoc)
     }
 
+    /// 进入长截图：选区交给长截图会话，覆盖层在拿到第一帧实时画面后才淡出
+    ///
+    /// 长截图得到的是新的实时画面，已画的标注不会带过去（长图标注见路线图）。
+    private func triggerLongCapture() {
+        commitActiveTextEditorIfNeeded()
+        guard let selection = stateMachine.selection, let handler = onLongCaptureExport else { return }
+        var finalDoc = undoStack.current
+        finalDoc.selection = selection
+        finalDoc.beautify = editorState.beautify
+        stateMachine.beginExporting()
+        // 工具条与放大镜先收起，只留选区边框，与长截图的边框原位衔接
+        toolbarHostingView?.isHidden = true
+        magnifierView?.isHidden = true
+        invalidateCanvas()
+        handler(finalDoc)
+    }
+
     // MARK: - 工具条、放大镜与光标布局
 
     private func updateMagnifier(at point: CGPoint, visible: Bool) {
@@ -1467,6 +1896,13 @@ final class CanvasView: NSView {
         let mag = ensureMagnifierMounted()
         mag.isHidden = false
         mag.update(cursorTopLeft: point, in: bounds)
+    }
+
+    /// 二级面板切换或打码模式增减滑块时，在下一主循环补算一次 SwiftUI `fittingSize` 避免动画期间裁切
+    private func scheduleToolbarRelayout() {
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshToolbarVisibilityAndPosition()
+        }
     }
 
     func refreshToolbarVisibilityAndPosition() {
@@ -1481,38 +1917,86 @@ final class CanvasView: NSView {
 
         ensureToolbarMounted()
         guard let hosting = toolbarHostingView else { return }
+        let shadowPad = Self.toolbarShadowCompensation
+
+        // 长图标注窗口：工具条悬浮固定在窗口底部外层容器上，滚动零抖动，且窄长图不会裁切工具条
+        if let container = externalToolbarContainer {
+            if !editorState.secondaryBarAbove {
+                editorState.secondaryBarAbove = true
+            }
+            hosting.layoutSubtreeIfNeeded()
+            let exactSize = hosting.fittingSize
+            let containerBounds = container.bounds
+            let bottomMargin: CGFloat = 14 - shadowPad
+            let x = ((containerBounds.width - exactSize.width) / 2).rounded()
+            let y: CGFloat
+            if container.isFlipped {
+                y = max(4 - shadowPad, containerBounds.height - exactSize.height - bottomMargin).rounded()
+            } else {
+                y = bottomMargin
+            }
+            let toolbarFrame = CGRect(
+                x: max(4 - shadowPad, x),
+                y: y,
+                width: exactSize.width,
+                height: exactSize.height
+            )
+            let wasHidden = hosting.isHidden
+            hosting.frame = toolbarFrame
+            if wasHidden {
+                hosting.isHidden = false
+                hosting.alphaValue = 1
+                animateToolbarEntrance(hosting, fromAbove: false)
+            }
+            return
+        }
 
         // 若开启了 macOS 外观美化，工具条以整个壁纸衬垫外框（钳制在屏幕内）作为停靠锚点，绝不遮挡壁纸或标题栏
         let rawAnchor = editorState.beautify.isEnabled
             ? editorState.beautify.previewFrameRect(for: selection)
             : selection
-        let layoutAnchorSelection = GeometryHelpers.clipRect(rawAnchor, to: bounds)
+        // 文档模式：画布比窗口长得多，工具条以当前可见区域为「屏幕」停靠，滚动时跟着可见区域走
+        let dockingBounds = isDocumentMode ? visibleRect : bounds
+        let layoutAnchorSelection = GeometryHelpers.clipRect(rawAnchor, to: dockingBounds)
+        // ToolbarLayout 以屏幕原点为 (0, 0) 计算：先平移到停靠区域自己的坐标系，算完再移回来
+        let dockingOrigin = dockingBounds.origin
+        let anchorInDocking = layoutAnchorSelection.offsetBy(dx: -dockingOrigin.x, dy: -dockingOrigin.y)
 
         hosting.layoutSubtreeIfNeeded()
-        let firstSize = hosting.fittingSize
+        let rawFirstSize = hosting.fittingSize
+        let firstVisualSize = CGSize(
+            width: max(1, rawFirstSize.width - shadowPad * 2),
+            height: max(1, rawFirstSize.height - shadowPad * 2)
+        )
         let probe = ToolbarLayout.position(
-            selection: layoutAnchorSelection,
-            screenBounds: bounds,
-            toolbarSize: firstSize
+            selection: anchorInDocking,
+            screenBounds: dockingBounds,
+            toolbarSize: firstVisualSize
         )
         if editorState.secondaryBarAbove != probe.secondaryBarAbove {
             editorState.secondaryBarAbove = probe.secondaryBarAbove
             hosting.layoutSubtreeIfNeeded()
         }
-        let exactSize = hosting.fittingSize
-        let layout = ToolbarLayout.position(
-            selection: layoutAnchorSelection,
-            screenBounds: bounds,
-            toolbarSize: exactSize
+        let rawExactSize = hosting.fittingSize
+        let exactVisualSize = CGSize(
+            width: max(1, rawExactSize.width - shadowPad * 2),
+            height: max(1, rawExactSize.height - shadowPad * 2)
         )
+        let layout = ToolbarLayout.position(
+            selection: anchorInDocking,
+            screenBounds: dockingBounds,
+            toolbarSize: exactVisualSize
+        )
+        let visualFrame = layout.frame.offsetBy(dx: dockingOrigin.x, dy: dockingOrigin.y)
+        let toolbarFrame = visualFrame.insetBy(dx: -shadowPad, dy: -shadowPad)
 
         let wasHidden = hosting.isHidden
-        hosting.frame = layout.frame
+        hosting.frame = toolbarFrame
         if wasHidden {
             hosting.isHidden = false
             hosting.alphaValue = 1
             // 工具条在选区下方时从选区方向（上方）滑入，在上方时从下方滑入
-            let isBelowSelection = layout.frame.minY >= layoutAnchorSelection.maxY - 1
+            let isBelowSelection = visualFrame.minY >= layoutAnchorSelection.maxY - 1
             animateToolbarEntrance(hosting, fromAbove: isBelowSelection)
         }
     }
@@ -1540,6 +2024,11 @@ final class CanvasView: NSView {
     }
 
     private func updateCursorForCurrentPoint() {
+        // 文档模式按住空格时显示抓手光标
+        if isDocumentMode, isSpaceKeyPressed {
+            (documentPanStart != nil ? NSCursor.closedHand : NSCursor.openHand).set()
+            return
+        }
         let point = lastPointerTopLeft
         guard let selection = stateMachine.selection else {
             CursorFactory.precisionCrosshair.set()
@@ -1557,7 +2046,7 @@ final class CanvasView: NSView {
         }
 
         // 2. 选区 8 方向缩放手柄（含精准 45° 斜向光标）
-        if let handle = stateMachine.hitTestHandle(at: point) {
+        if !isDocumentMode, let handle = stateMachine.hitTestHandle(at: point) {
             CursorFactory.cursor(for: handle).set()
             return
         }
@@ -1571,7 +2060,8 @@ final class CanvasView: NSView {
                     CursorFactory.precisionCrosshair.set()
                 }
             } else {
-                NSCursor.openHand.set()
+                // 文档模式选区不能拖动，用普通箭头
+                (isDocumentMode ? NSCursor.arrow : NSCursor.openHand).set()
             }
         } else {
             CursorFactory.precisionCrosshair.set()
@@ -1586,11 +2076,18 @@ final class CanvasView: NSView {
     /// 完全跳过 `setNeedsDisplay`，拖动框选全程纯 GPU 合成、120fps 零 CPU 绘屏开销！
     func invalidateCanvas() {
         syncOverlayLayers()
+        updateScrollModeBadge()
         let hasCanvasContent = hasDrawableCanvasContent()
         let region = hasCanvasContent ? annotationRegion() : .null
         let dirty = region.union(lastDirtyRegion)
         if !dirty.isNull && !dirty.isEmpty {
-            setNeedsDisplay(dirty.intersection(bounds))
+            // 不再把标脏区域暴力截断到 visibleRect：AppKit 瓦片缓存会保留滚出视口的旧画布，
+            // 若视口外发生撤销/删除/聚光灯变更却不标脏，滚回时会永久残留幽灵图形；
+            // draw(_ dirtyRect:) 已内置 dirtyRect 相交剔除，标脏实际变动区域不会拖慢滚动帧率
+            let target = dirty.intersection(bounds)
+            if !target.isEmpty {
+                setNeedsDisplay(target)
+            }
         }
         lastDirtyRegion = region
     }
@@ -1607,6 +2104,17 @@ final class CanvasView: NSView {
         }
         let fullRegion = selection.insetBy(dx: -28, dy: -28).integral
 
+        // 若当前选中标注被拖出选区外超过 28pt，把其控制框并入脏区，避免选区外留残影
+        var expandedFull = fullRegion
+        if let selectedID = selectedAnnotationID,
+           let selected = undoStack.current.items.first(where: { $0.id == selectedID }) {
+            let selBox = CoordinateSpace.selectionRectToDisplayTopLeft(
+                selected.effectiveBounds,
+                selectionTopLeft: selection
+            ).insetBy(dx: -16, dy: -16).integral
+            expandedFull = expandedFull.union(selBox)
+        }
+
         // 拖动中只重绘“正在交互的那一个标注”的包围盒：配合 invalidateCanvas 里与上一帧区域取并集，
         // 新旧位置都会被重绘、不留残影。以前每帧整块重绘“选区 + 28pt”，5K 全屏选区拖动标注会掉帧
         let interactive: Annotation?
@@ -1620,7 +2128,7 @@ final class CanvasView: NSView {
         }
         guard let item = interactive, item.kind != .spotlight else {
             // 聚光灯会压暗整个选区，仍整块重绘
-            return fullRegion
+            return expandedFull
         }
         // 余量覆盖描边、箭头翼、荧光笔宽度（线宽 × 4.5 的一半）、文字底卡、投影与选中手柄
         let margin = 16 + item.style.lineWidth * 5
@@ -1628,7 +2136,7 @@ final class CanvasView: NSView {
             item.effectiveBounds,
             selectionTopLeft: selection
         )
-        return bounds.insetBy(dx: -margin, dy: -margin).integral.intersection(fullRegion)
+        return bounds.insetBy(dx: -margin, dy: -margin).integral.intersection(expandedFull)
     }
 
     /// 同步所有 GPU 图层：遮罩挖空、macOS 外观实时预览、悬停描边、十字线、选区边框与标签
@@ -1670,12 +2178,12 @@ final class CanvasView: NSView {
 
         let isBeautifyActive = editorState.beautify.isEnabled
         chromeLayer.updateSelection(
-            selection,
+            isDocumentMode ? nil : selection,
             showHandles: !isSelecting,
             isBeautifyActive: isBeautifyActive
         )
 
-        if let selection {
+        if let selection, !isDocumentMode {
             let finalSize = editorState.beautify.finalCanvasSize(for: selection.size)
             let pxW = Int((finalSize.width * snapshot.backingScaleFactor).rounded())
             let pxH = Int((finalSize.height * snapshot.backingScaleFactor).rounded())
@@ -1702,7 +2210,8 @@ final class CanvasView: NSView {
 
         // 空闲态保持画面干净：悬停窗口只用细描边提示，不再弹应用名标签
         chromeLayer.updateHoverBadge(text: nil, anchor: nil)
-        chromeLayer.updateParameterBadge(text: parameterOverlayText, selection: selection)
+        // 文档模式下参数气泡居中于当前可见区域，避免 ⌥ + 滚轮调参数时气泡落在屏幕外
+        chromeLayer.updateParameterBadge(text: parameterOverlayText, selection: isDocumentMode ? visibleRect : selection)
     }
 
     private func syncBackdrop() {
@@ -1771,13 +2280,15 @@ final class CanvasView: NSView {
                 selectionInDisplayTopLeft: selection,
                 mosaicCache: mosaicCache
             )
+            let dirtyInSelection = CoordinateSpace.displayTopLeftRectToSelection(dirtyRect, selectionTopLeft: selection)
             AnnotationRenderer.render(
                 items: undoStack.current.items,
                 draft: draft,
                 selectionSize: selection.size,
                 in: ctx,
                 environment: env,
-                hiddenAnnotationID: editingExistingTextID
+                hiddenAnnotationID: editingExistingTextID,
+                dirtyRect: dirtyInSelection
             )
 
             if let selectedID = selectedAnnotationID,
@@ -1788,4 +2299,9 @@ final class CanvasView: NSView {
             ctx.restoreGState()
         }
     }
+}
+
+/// 不接收鼠标的磨砂视图：覆盖层上的提示不能挡住从它下面开始的框选
+private final class PassthroughEffectView: NSVisualEffectView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

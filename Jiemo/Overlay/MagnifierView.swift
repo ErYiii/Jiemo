@@ -200,8 +200,12 @@ final class MagnifierView: NSView {
         if let image = frozenImage, screenSizePt.width > 0, screenSizePt.height > 0 {
             let scaleX = CGFloat(image.width) / screenSizePt.width
             let scaleY = CGFloat(image.height) / screenSizePt.height
-            let centerPx = Int((cursorTopLeft.x * scaleX).rounded(.down))
-            let centerPy = Int((cursorTopLeft.y * scaleY).rounded(.down))
+            let centerPx = lastSampledPixelX >= 0
+                ? lastSampledPixelX
+                : max(0, min(image.width - 1, Int((cursorTopLeft.x * scaleX).rounded(.down))))
+            let centerPy = lastSampledPixelY >= 0
+                ? lastSampledPixelY
+                : max(0, min(image.height - 1, Int((cursorTopLeft.y * scaleY).rounded(.down))))
             let half = gridCells / 2
 
             let startPx = centerPx - half

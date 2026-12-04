@@ -376,7 +376,7 @@ Task { @MainActor in
         let pinImage = try ExportService.composeImage(snapshot: snapshot, document: AnnotationDocument(selection: pinSel), outputColorSpace: ExportService.sRGBColorSpace)
         PinWindowManager.shared.pin(image: pinImage, pngData: try ExportService.encodePNG(from: pinImage, backingScale: scale),
                                     backingScale: scale, initialOrigin: CGPoint(x: screenFrame.minX + 110 * k, y: screenFrame.maxY - 940 * k),
-                                    onReannotate: nil, onSave: { _, _ in nil })
+                                    onReannotate: nil, onSave: { _, _, done in done(nil) })
 
         let cardSize = QuickPreviewGeometry.cardSize(for: CGSize(width: image.width, height: image.height))
         let thumb = QuickPreviewPresenter.makeThumbnail(image, maxPixelSize: CGSize(width: cardSize.width * scale, height: cardSize.height * scale))
@@ -386,7 +386,7 @@ Task { @MainActor in
                                           canAnnotate: true, preRenderedThumbnail: thumb)
         QuickPreviewPresenter.shared.show(payload: payload,
                                           sourceRectGlobal: CGRect(x: sel.minX, y: screenSize.height - sel.maxY, width: sel.width, height: sel.height),
-                                          corner: .bottomRight, onAnnotate: {}, onPin: {}, onSave: { nil }, onRevealInFinder: { _ in })
+                                          corner: .bottomRight, onAnnotate: {}, onPin: {}, onSave: { done in done(nil) }, onRevealInFinder: { _ in })
         await sleep(2.4)
         try await capture("preview-and-pin", crop: CGRect(origin: .zero, size: screenSize))
         QuickPreviewPresenter.shared.dismissImmediately()

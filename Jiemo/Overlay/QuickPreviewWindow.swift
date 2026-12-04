@@ -15,6 +15,8 @@ struct QuickPreviewPayload {
     let canAnnotate: Bool
     /// 可选后台预生成的高清缩略图（避免在主线程同步缩放 4K/5K 截图）
     let preRenderedThumbnail: CGImage?
+    /// 长截图：卡片只展示顶部一段，状态栏仍显示完整尺寸
+    let isLongImage: Bool
 
     init(
         image: CGImage,
@@ -25,7 +27,8 @@ struct QuickPreviewPayload {
         savedFileURL: URL?,
         fileNameTemplate: String,
         canAnnotate: Bool,
-        preRenderedThumbnail: CGImage? = nil
+        preRenderedThumbnail: CGImage? = nil,
+        isLongImage: Bool = false
     ) {
         self.image = image
         self.pngData = pngData
@@ -36,6 +39,18 @@ struct QuickPreviewPayload {
         self.fileNameTemplate = fileNameTemplate
         self.canAnnotate = canAnnotate
         self.preRenderedThumbnail = preRenderedThumbnail
+        self.isLongImage = isLongImage
+    }
+
+    /// 卡片里实际展示的像素尺寸（长截图裁成顶部一段）
+    var displayPixelSize: CGSize {
+        isLongImage ? QuickPreviewGeometry.longImageVisiblePixelSize(pixelSize) : pixelSize
+    }
+
+    /// 卡片里实际展示的图像（长截图为顶部裁切，零拷贝）
+    var displayImage: CGImage {
+        guard isLongImage else { return image }
+        return QuickPreviewGeometry.topCrop(image, to: displayPixelSize)
     }
 }
 
@@ -62,6 +77,34 @@ enum QuickPreviewGeometry {
         guard size.width > 0, size.height > 0 else { return box }
         let scale = min(box.width / size.width, box.height / size.height, 1_000)
         return CGSize(width: size.width * scale, height: size.height * scale)
+    }
+
+    /// 长截图在卡片中最多展示的高宽比（纵向）：再长的部分不展示，卡片不会变成一根细条。
+    /// 取略横的比例，卡片宽度足够放下「已保存 1280 × 10152」这样的状态文字
+    static let longImageMaxAspect: CGFloat = 0.9
+    /// 横向长截图在卡片中最多展示的宽高比：再宽的部分只展示左侧一段，避免卡片压成细横条
+    static let longImageMaxWideAspect: CGFloat = 1.8
+
+    /// 长截图在卡片中展示的像素尺寸：
+    /// - 纵向超长图：宽度不变，高度最多为宽度的 `longImageMaxAspect` 倍（展示顶部）
+    /// - 横向超宽图：高度不变，宽度最多为高度的 `longImageMaxWideAspect` 倍（展示左侧）
+    static func longImageVisiblePixelSize(_ pixelSize: CGSize) -> CGSize {
+        guard pixelSize.width > 0, pixelSize.height > 0 else { return pixelSize }
+        let maxHeight = (pixelSize.width * longImageMaxAspect).rounded()
+        if pixelSize.height > maxHeight {
+            return CGSize(width: pixelSize.width, height: maxHeight)
+        }
+        let maxWidth = (pixelSize.height * longImageMaxWideAspect).rounded()
+        if pixelSize.width > maxWidth {
+            return CGSize(width: maxWidth, height: pixelSize.height)
+        }
+        return pixelSize
+    }
+
+    /// 裁出图像起始段（纵向取顶部、横向取左侧；CGImage 裁切原点在左上，共享原始像素，不复制）
+    static func topCrop(_ image: CGImage, to size: CGSize) -> CGImage {
+        let rect = CGRect(x: 0, y: 0, width: min(CGFloat(image.width), size.width), height: min(CGFloat(image.height), size.height))
+        return image.cropping(to: rect) ?? image
     }
 
     /// 卡片尺寸：按截图比例缩放，并不小于最小尺寸
@@ -134,7 +177,7 @@ final class QuickPreviewPresenter {
         corner: QuickPreviewCorner,
         onAnnotate: @escaping () -> Void,
         onPin: @escaping () -> Void,
-        onSave: @escaping () -> URL?,
+        onSave: @escaping (@escaping @MainActor (URL?) -> Void) -> Void,
         onRevealInFinder: @escaping (URL) -> Void
     ) {
         dismissImmediately()
@@ -142,7 +185,9 @@ final class QuickPreviewPresenter {
 
         let screen = Self.targetScreen(for: sourceRectGlobal)
         let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
-        let cardSize = QuickPreviewGeometry.cardSize(for: payload.pixelSize)
+        let displayPixelSize = payload.displayPixelSize
+        let displayImage = payload.displayImage
+        let cardSize = QuickPreviewGeometry.cardSize(for: displayPixelSize)
         let cardRect = QuickPreviewGeometry.cardRect(size: cardSize, corner: corner, visibleFrame: visible)
         let inset = QuickPreviewGeometry.shadowInset
         let panelFrame = cardRect.insetBy(dx: -inset, dy: -inset)
@@ -150,10 +195,10 @@ final class QuickPreviewPresenter {
         let thumbScale = screen?.backingScaleFactor ?? 2
         let thumbnail = payload.preRenderedThumbnail
             ?? Self.makeThumbnail(
-                payload.image,
+                displayImage,
                 maxPixelSize: CGSize(width: cardSize.width * thumbScale, height: cardSize.height * thumbScale)
             )
-            ?? payload.image
+            ?? displayImage
 
         let state = QuickPreviewState(
             payload: payload,
@@ -215,11 +260,11 @@ final class QuickPreviewPresenter {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if let source = sourceRectGlobal, let screen, !reduceMotion,
            source.width >= 8, source.height >= 8 {
-            let target = QuickPreviewGeometry.imageRect(in: cardRect, pixelSize: payload.pixelSize)
+            let target = QuickPreviewGeometry.imageRect(in: cardRect, pixelSize: displayPixelSize)
             let animator = CaptureFlightAnimator()
             flight = animator
             animator.fly(
-                image: payload.image,
+                image: displayImage,
                 from: source,
                 to: target,
                 screen: screen,
@@ -351,18 +396,17 @@ final class QuickPreviewPresenter {
         return NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens.first
     }
 
-    /// 生成卡片尺寸的高质量缩略图（纯函数，可在后台线程调用）：卡片重绘时不再每次缩放整张大图
+    /// 生成卡片尺寸的高质量缩略图（纯函数，可在后台线程调用；HDR/XDR 色空间自动安全降级）
     nonisolated static func makeThumbnail(_ image: CGImage, maxPixelSize: CGSize) -> CGImage? {
         let src = CGSize(width: image.width, height: image.height)
         let fit = QuickPreviewGeometry.aspectFit(src, in: maxPixelSize)
         let w = Int(fit.width.rounded())
         let h = Int(fit.height.rounded())
         guard w > 0, h > 0, w < image.width || h < image.height else { return image }
-        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = ExportService.makeBitmapContext(
+            width: w,
+            height: h,
+            preferredColorSpace: image.colorSpace
         ) else { return nil }
         ctx.interpolationQuality = .high
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
@@ -513,9 +557,10 @@ private final class QuickPreviewState {
     let onDragStateChanged: (Bool) -> Void
     let onAnnotate: () -> Void
     let onPin: () -> Void
-    let onSaveAction: () -> URL?
+    let onSaveAction: (@escaping @MainActor (URL?) -> Void) -> Void
     let onRevealInFinder: (URL) -> Void
     let onClose: () -> Void
+    private var isSaving = false
 
     init(
         payload: QuickPreviewPayload,
@@ -525,7 +570,7 @@ private final class QuickPreviewState {
         onDragStateChanged: @escaping (Bool) -> Void,
         onAnnotate: @escaping () -> Void,
         onPin: @escaping () -> Void,
-        onSave: @escaping () -> URL?,
+        onSave: @escaping (@escaping @MainActor (URL?) -> Void) -> Void,
         onRevealInFinder: @escaping (URL) -> Void,
         onClose: @escaping () -> Void
     ) {
@@ -552,9 +597,15 @@ private final class QuickPreviewState {
             onRevealInFinder(existing)
             return
         }
-        if let newURL = onSaveAction() {
-            savedURL = newURL
-            statusText = "已保存"
+        guard !isSaving else { return }
+        isSaving = true
+        onSaveAction { [weak self] newURL in
+            guard let self else { return }
+            self.isSaving = false
+            if let newURL {
+                self.savedURL = newURL
+                self.statusText = "已保存"
+            }
         }
     }
 
@@ -599,6 +650,7 @@ private struct QuickPreviewCardView: View {
             DraggablePreviewThumbnail(
                 image: state.thumbnail,
                 pngData: state.payload.pngData,
+                savedFileURL: state.savedURL,
                 fileNameTemplate: state.payload.fileNameTemplate,
                 pixelSize: state.payload.pixelSize,
                 onClick: {
@@ -634,13 +686,14 @@ private struct QuickPreviewCardView: View {
         }
         .shadow(color: .black.opacity(0.30), radius: 14, x: 0, y: 6)
         .shadow(color: .black.opacity(0.14), radius: 1.5, x: 0, y: 0.5)
-        .padding(QuickPreviewGeometry.shadowInset)
-        .environment(\.colorScheme, .dark)
-        .animation(.easeOut(duration: 0.14), value: isHovered)
+        // 悬停热区严格限定在卡片本体内（位于透明阴影 padding 之前），避免鼠标离卡片 20pt 就提前触发遮罩
         .onHover { hovering in
             isHovered = hovering
             state.onHoverChanged(hovering)
         }
+        .padding(QuickPreviewGeometry.shadowInset)
+        .environment(\.colorScheme, .dark)
+        .animation(.easeOut(duration: 0.14), value: isHovered)
     }
 
     /// 静止态：底部渐变压暗 + 一行状态（✓ 已复制 · 2880 × 1800）
@@ -680,23 +733,19 @@ private struct QuickPreviewCardView: View {
         }
     }
 
-    /// 悬停态：整体轻压暗，浮出三个圆形操作 + 左上角关闭
+    /// 悬停态：底部紧凑操作栏 + 左上角关闭，上半区完整留给「点击标注 / 拖拽发图」不遮挡拖拽手势
     private var hoverActions: some View {
         ZStack {
-            Color.black.opacity(0.40)
-                .allowsHitTesting(false)
-
-            HStack(spacing: 10) {
-                if state.payload.canAnnotate {
-                    PreviewActionBubble(title: "标注", symbol: "pencil.tip", action: state.onAnnotate)
-                }
-                PreviewActionBubble(title: "贴图", symbol: "pin.fill", action: state.onPin)
-                PreviewActionBubble(
-                    title: state.savedURL != nil ? "定位" : "保存",
-                    symbol: state.savedURL != nil ? "folder.fill" : "arrow.down.to.line",
-                    action: state.handleSaveOrReveal
-                )
-            }
+            LinearGradient(
+                stops: [
+                    .init(color: .black.opacity(0.18), location: 0),
+                    .init(color: .black.opacity(0.22), location: 0.45),
+                    .init(color: .black.opacity(0.68), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
 
             VStack {
                 HStack {
@@ -714,6 +763,17 @@ private struct QuickPreviewCardView: View {
                     Spacer()
                 }
                 Spacer()
+                HStack(spacing: 8) {
+                    if state.payload.canAnnotate {
+                        PreviewActionBubble(title: "标注", symbol: "pencil.tip", action: state.onAnnotate)
+                    }
+                    PreviewActionBubble(title: "贴图", symbol: "pin.fill", action: state.onPin)
+                    PreviewActionBubble(
+                        title: state.savedURL != nil ? "定位" : "保存",
+                        symbol: state.savedURL != nil ? "folder.fill" : "arrow.down.to.line",
+                        action: state.handleSaveOrReveal
+                    )
+                }
             }
             .padding(6)
         }
@@ -766,6 +826,7 @@ private struct PreviewActionBubble: View {
 private struct DraggablePreviewThumbnail: NSViewRepresentable {
     let image: CGImage
     let pngData: Data
+    let savedFileURL: URL?
     let fileNameTemplate: String
     let pixelSize: CGSize
     let onClick: () -> Void
@@ -786,6 +847,7 @@ private struct DraggablePreviewThumbnail: NSViewRepresentable {
         view.configure(
             image: image,
             pngData: pngData,
+            savedFileURL: savedFileURL,
             fileNameTemplate: fileNameTemplate,
             pixelSize: pixelSize,
             onClick: onClick,
@@ -800,6 +862,10 @@ private final class DraggableImageNSView: NSView, NSDraggingSource {
 
     private var cgImage: CGImage?
     private var pngData: Data = Data()
+    private var savedFileURL: URL?
+    /// 后台预写好的拖拽临时文件：拖拽起步零主线程写盘卡顿
+    private var preparedDragURL: URL?
+    private var prepareTask: Task<Void, Never>?
     private var fileNameTemplate: String = ExportService.defaultFileNameTemplate
     private var pixelSize: CGSize = .zero
     private var onClick: (() -> Void)?
@@ -812,22 +878,43 @@ private final class DraggableImageNSView: NSView, NSDraggingSource {
     func configure(
         image: CGImage,
         pngData: Data,
+        savedFileURL: URL?,
         fileNameTemplate: String,
         pixelSize: CGSize,
         onClick: @escaping () -> Void,
         onSwipeDismiss: @escaping () -> Void,
         onDragStateChanged: @escaping (Bool) -> Void
     ) {
-        if cgImage !== image {
+        let imageChanged = cgImage !== image
+        if imageChanged {
             cgImage = image
             needsDisplay = true
         }
         self.pngData = pngData
+        self.savedFileURL = savedFileURL
         self.fileNameTemplate = fileNameTemplate
         self.pixelSize = pixelSize
         self.onClick = onClick
         self.onSwipeDismiss = onSwipeDismiss
         self.onDragStateChanged = onDragStateChanged
+
+        if imageChanged {
+            preparedDragURL = nil
+            prepareTask?.cancel()
+            // 已有保存文件时拖拽直接复用；否则后台预写临时 PNG 并顺带清理陈旧临时文件
+            if savedFileURL == nil, !pngData.isEmpty {
+                let data = pngData
+                let template = fileNameTemplate
+                let size = pixelSize
+                prepareTask = Task { [weak self] in
+                    let url = await Task.detached(priority: .utility) {
+                        Self.writeTempDragFile(pngData: data, template: template, pixelSize: size)
+                    }.value
+                    guard let self, !Task.isCancelled else { return }
+                    self.preparedDragURL = url
+                }
+            }
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -854,15 +941,25 @@ private final class DraggableImageNSView: NSView, NSDraggingSource {
         guard hypot(current.x - start.x, current.y - start.y) >= 4 else { return }
         dragStartPoint = nil
 
-        let dragDir = Self.prepareDragTempDirectory()
-        let tempURL = ExportService.resolveUniqueFileURL(
-            in: dragDir,
-            template: fileNameTemplate,
-            pixelSize: pixelSize
-        )
-        try? pngData.write(to: tempURL, options: .atomic)
+        // 优先使用已保存文件或后台预写好的临时文件；若极速起拖时尚未写完再兜底写入，写盘失败不发起无效拖拽
+        let dragURL: URL?
+        if let saved = savedFileURL, FileManager.default.fileExists(atPath: saved.path) {
+            dragURL = saved
+        } else if let prepared = preparedDragURL, FileManager.default.fileExists(atPath: prepared.path) {
+            dragURL = prepared
+        } else {
+            let fallback = Self.writeTempDragFile(
+                pngData: pngData,
+                template: fileNameTemplate,
+                pixelSize: pixelSize,
+                cleanupOldFiles: false
+            )
+            preparedDragURL = fallback
+            dragURL = fallback
+        }
+        guard let dragURL else { return }
 
-        let draggingItem = NSDraggingItem(pasteboardWriter: tempURL as NSURL)
+        let draggingItem = NSDraggingItem(pasteboardWriter: dragURL as NSURL)
         let previewNSImage = NSImage(cgImage: cgImage, size: bounds.size)
         draggingItem.setDraggingFrame(bounds, contents: previewNSImage)
 
@@ -870,27 +967,45 @@ private final class DraggableImageNSView: NSView, NSDraggingSource {
         beginDraggingSession(with: [draggingItem], event: event, source: self)
     }
 
-    /// 准备专属拖拽临时目录并顺带清理超过 10 分钟的陈旧临时文件，避免临时目录堆积与重名覆盖
-    private static func prepareDragTempDirectory() -> URL {
+    /// 在后台准备拖拽临时 PNG（可选顺带清理超过 10 分钟的陈旧临时文件），写盘失败返回 nil
+    private nonisolated static func writeTempDragFile(
+        pngData: Data,
+        template: String,
+        pixelSize: CGSize,
+        cleanupOldFiles: Bool = true
+    ) -> URL? {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("jiemo-drag", isDirectory: true)
-        if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        let expireBefore = Date().addingTimeInterval(-600)
-        if let files = try? fm.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for file in files {
-                let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                if modified < expireBefore {
-                    try? fm.removeItem(at: file)
+        do {
+            if !fm.fileExists(atPath: dir.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            if cleanupOldFiles {
+                let expireBefore = Date().addingTimeInterval(-600)
+                if let files = try? fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.contentModificationDateKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for file in files {
+                        let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        if modified < expireBefore {
+                            try? fm.removeItem(at: file)
+                        }
+                    }
                 }
             }
+            let tempURL = ExportService.resolveUniqueFileURL(
+                in: dir,
+                template: template,
+                pixelSize: pixelSize
+            )
+            try pngData.write(to: tempURL, options: .atomic)
+            return tempURL
+        } catch {
+            AppLogger.export.error("准备拖拽临时 PNG 失败：\(error.localizedDescription, privacy: .public)")
+            return nil
         }
-        return dir
     }
 
     /// 单击（未发生拖动）即进入标注，与 macOS 系统截图缩略图的习惯一致

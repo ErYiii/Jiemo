@@ -42,3 +42,57 @@ final class QuickPreviewGeometryTests: XCTestCase {
         XCTAssertEqual(rect.midY, card.midY, accuracy: 0.001)
     }
 }
+
+final class QuickPreviewLongImageTests: XCTestCase {
+
+    func testLongImageShowsTopPortionOnly() {
+        let visible = QuickPreviewGeometry.longImageVisiblePixelSize(CGSize(width: 1280, height: 10_152))
+        XCTAssertEqual(visible.width, 1280)
+        XCTAssertEqual(visible.height, (1280 * QuickPreviewGeometry.longImageMaxAspect).rounded())
+    }
+
+    func testShortLongCaptureIsNotCropped() {
+        // 只滚了一点点的长截图，本身就不长，不裁
+        let size = CGSize(width: 1280, height: 900)
+        XCTAssertEqual(QuickPreviewGeometry.longImageVisiblePixelSize(size), size)
+    }
+
+    func testLongImageCardIsWideEnoughForStatusText() {
+        let visible = QuickPreviewGeometry.longImageVisiblePixelSize(CGSize(width: 1280, height: 30_000))
+        let card = QuickPreviewGeometry.cardSize(for: visible)
+        XCTAssertGreaterThanOrEqual(card.width, 160, "卡片要放得下「已保存 1280 × 30000」")
+        XCTAssertLessThanOrEqual(card.height, QuickPreviewGeometry.maxThumbnail.height)
+    }
+
+    func testPayloadDisplayImageIsTopCrop() throws {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 100, height: 1000, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ))
+        let image = try XCTUnwrap(context.makeImage())
+        let payload = QuickPreviewPayload(
+            image: image, pngData: Data(), backingScale: 2, pixelSize: CGSize(width: 100, height: 1000),
+            statusBadge: "已复制", savedFileURL: nil, fileNameTemplate: "", canAnnotate: false, isLongImage: true
+        )
+        XCTAssertEqual(payload.displayImage.height, 90)
+        XCTAssertEqual(payload.displayImage.width, 100)
+
+        let regular = QuickPreviewPayload(
+            image: image, pngData: Data(), backingScale: 2, pixelSize: CGSize(width: 100, height: 1000),
+            statusBadge: "已复制", savedFileURL: nil, fileNameTemplate: "", canAnnotate: true
+        )
+        XCTAssertEqual(regular.displayImage.height, 1000, "普通截图不受影响")
+    }
+
+    func testWideLongImageCropsLeadingEdgeAndDetectsWidePin() {
+        // 横向超宽长图：预览卡片只展示左侧一段，避免压成细横条
+        let visible = QuickPreviewGeometry.longImageVisiblePixelSize(CGSize(width: 12_000, height: 800))
+        XCTAssertEqual(visible.height, 800)
+        XCTAssertEqual(visible.width, (800 * QuickPreviewGeometry.longImageMaxWideAspect).rounded())
+
+        // 贴图窗口正确识别超宽横图
+        XCTAssertTrue(PinnedScreenshotWindow.isWideImage(CGSize(width: 4000, height: 600), visibleWidth: 1500))
+        XCTAssertFalse(PinnedScreenshotWindow.isWideImage(CGSize(width: 1000, height: 600), visibleWidth: 1500))
+    }
+}

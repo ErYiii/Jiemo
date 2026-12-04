@@ -15,13 +15,16 @@ enum AnnotationRenderer {
     }
 
     /// 渲染整个标注列表（可选附加正在绘制中的临时草稿标注）
+    /// - Parameter dirtyRect: 可选脏区域（选区局部坐标系）。传入时仅渲染与该区域相交的标注，
+    ///   使超长图滚动与局部交互跳过屏幕外数万像素的标注计算。
     static func render(
         items: [Annotation],
         draft: Annotation? = nil,
         selectionSize: CGSize,
         in ctx: CGContext,
         environment: RenderEnvironment,
-        hiddenAnnotationID: UUID? = nil
+        hiddenAnnotationID: UUID? = nil,
+        dirtyRect: CGRect? = nil
     ) {
         var allItems = items
         if let draft {
@@ -40,6 +43,7 @@ enum AnnotationRenderer {
 
         // 第 1 层：打码层（马赛克 / 模糊 / 安全遮挡）
         for item in allItems where item.kind == .mosaic {
+            guard intersectsDirtyRect(item, dirtyRect: dirtyRect) else { continue }
             drawMosaic(item, isDraft: item.id == draftID, in: ctx, environment: environment)
         }
 
@@ -51,11 +55,14 @@ enum AnnotationRenderer {
 
         // 第 3 层：荧光高亮笔（半透明宽笔触，置于普通矢量图形之下）
         for item in allItems where item.kind == .highlight {
+            guard intersectsDirtyRect(item, dirtyRect: dirtyRect) else { continue }
             drawHighlight(item, in: ctx)
         }
 
         // 第 4 层：常规矢量标注（按用户绘制先后顺次绘制）
         for item in allItems {
+            guard item.kind != .mosaic, item.kind != .spotlight, item.kind != .highlight else { continue }
+            guard intersectsDirtyRect(item, dirtyRect: dirtyRect) else { continue }
             switch item.kind {
             case .rect:
                 drawRect(item, in: ctx)
@@ -75,6 +82,117 @@ enum AnnotationRenderer {
         }
 
         ctx.restoreGState()
+    }
+
+    /// 判断标注视觉包围盒（含描边、箭头翼、文字底卡与投影余量）是否与当前绘制区域相交
+    private static func intersectsDirtyRect(_ item: Annotation, dirtyRect: CGRect?) -> Bool {
+        guard let dirtyRect else { return true }
+        let margin: CGFloat
+        switch item.kind {
+        case .highlight:
+            margin = max(16.0, item.style.lineWidth * 4.5) + 4
+        case .arrow:
+            margin = max(20.0, item.style.lineWidth * 5.0)
+        case .text:
+            margin = 20.0
+        default:
+            margin = max(12.0, item.style.lineWidth * 2.5 + 8.0)
+        }
+        return item.effectiveBounds.insetBy(dx: -margin, dy: -margin).intersects(dirtyRect)
+    }
+
+    /// 纯 CoreText 线程安全系统字体（导出与剪贴板回调可能在后台线程调用，绝不依赖 AppKit NSFont）
+    static func makeTextCTFont(size: CGFloat) -> CTFont {
+        let base = CTFontCreateUIFontForLanguage(.system, size, nil)
+            ?? CTFontCreateWithName("HelveticaNeue" as CFString, size, nil)
+        let traits: [CFString: Any] = [kCTFontWeightTrait: NSFont.Weight.semibold.rawValue]
+        let descriptor = CTFontDescriptorCreateWithAttributes([
+            kCTFontTraitsAttribute: traits as CFDictionary
+        ] as CFDictionary)
+        return CTFontCreateCopyWithAttributes(base, size, nil, descriptor)
+    }
+
+    /// 纯 CoreText 线程安全等宽数字粗体（用于序号徽章）
+    private static func makeCounterCTFont(size: CGFloat) -> CTFont {
+        let base = CTFontCreateUIFontForLanguage(.system, size, nil)
+            ?? CTFontCreateWithName("HelveticaNeue-Bold" as CFString, size, nil)
+        let traits: [CFString: Any] = [kCTFontWeightTrait: NSFont.Weight.bold.rawValue]
+        let monoNumbers: [[CFString: Any]] = [[
+            kCTFontFeatureTypeIdentifierKey: kNumberSpacingType,
+            kCTFontFeatureSelectorIdentifierKey: kMonospacedNumbersSelector
+        ]]
+        let descriptor = CTFontDescriptorCreateWithAttributes([
+            kCTFontTraitsAttribute: traits as CFDictionary,
+            kCTFontFeatureSettingsAttribute: monoNumbers as CFArray
+        ] as CFDictionary)
+        return CTFontCreateCopyWithAttributes(base, size, nil, descriptor)
+    }
+
+    /// 与 `drawText` 100% 同源的 CoreText 文本段落属性，确保测高与渲染完全一致
+    private static func makeTextParagraphStyle() -> CTParagraphStyle {
+        var lineBreak = CTLineBreakMode.byWordWrapping
+        var lineSpacing: CGFloat = 2.0
+        return withUnsafePointer(to: &lineBreak) { breakPtr in
+            withUnsafePointer(to: &lineSpacing) { spacingPtr in
+                let settings = [
+                    CTParagraphStyleSetting(
+                        spec: .lineBreakMode,
+                        valueSize: MemoryLayout<CTLineBreakMode>.size,
+                        value: breakPtr
+                    ),
+                    CTParagraphStyleSetting(
+                        spec: .minimumLineSpacing,
+                        valueSize: MemoryLayout<CGFloat>.size,
+                        value: spacingPtr
+                    ),
+                    CTParagraphStyleSetting(
+                        spec: .maximumLineSpacing,
+                        valueSize: MemoryLayout<CGFloat>.size,
+                        value: spacingPtr
+                    )
+                ]
+                return CTParagraphStyleCreate(settings, settings.count)
+            }
+        }
+    }
+
+    /// 用与 `drawText` 相同的 CoreText 排版引擎计算多行文字所需尺寸（彻底消除中英文混排末行被裁切）
+    static func measureTextSize(text: String, fontSize: CGFloat, maxWidth: CGFloat) -> CGSize {
+        let safeMaxWidth = max(24, maxWidth)
+        let ctFont = makeTextCTFont(size: fontSize)
+        let paragraphStyle = makeTextParagraphStyle()
+        let attributes: [CFString: Any] = [
+            kCTFontAttributeName: ctFont,
+            kCTParagraphStyleAttributeName: paragraphStyle
+        ]
+        guard let attributed = CFAttributedStringCreate(
+            kCFAllocatorDefault,
+            text as CFString,
+            attributes as CFDictionary
+        ) else {
+            return CGSize(width: safeMaxWidth, height: ceil(fontSize * 1.45))
+        }
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
+        let constraints = CGSize(width: safeMaxWidth, height: .greatestFiniteMagnitude)
+        let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+            framesetter,
+            CFRange(location: 0, length: 0),
+            nil,
+            constraints,
+            nil
+        )
+        // CoreText 不计入末尾空换行符的最后一行，若以换行结尾则补足一行高度
+        let trailingNewlineExtra: CGFloat = text.hasSuffix("\n") ? ceil(fontSize * 1.4) : 0
+        return CGSize(
+            width: min(safeMaxWidth, max(16, ceil(suggested.width) + 2)),
+            height: max(ceil(fontSize * 1.4), ceil(suggested.height + trailingNewlineExtra) + 2)
+        )
+    }
+
+    private static let blackCGColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+    private static let whiteCGColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+    private static func srgbGray(_ white: CGFloat, alpha: CGFloat) -> CGColor {
+        CGColor(srgbRed: white, green: white, blue: white, alpha: alpha)
     }
 
     /// 仅在交互画布上绘制选中标注的控制框与可拖拽手柄（导出时不调用）
@@ -142,7 +260,7 @@ enum AnnotationRenderer {
         ctx.setShadow(
             offset: CGSize(width: 0, height: 1),
             blur: 2.5,
-            color: NSColor.black.withAlphaComponent(0.22).cgColor
+            color: srgbGray(0, alpha: 0.22)
         )
         ctx.addPath(path)
         ctx.strokePath()
@@ -164,7 +282,7 @@ enum AnnotationRenderer {
         ctx.setShadow(
             offset: CGSize(width: 0, height: 1),
             blur: 2.5,
-            color: NSColor.black.withAlphaComponent(0.22).cgColor
+            color: srgbGray(0, alpha: 0.22)
         )
         ctx.strokeEllipse(in: rect)
         ctx.restoreGState()
@@ -220,7 +338,7 @@ enum AnnotationRenderer {
         ctx.setShadow(
             offset: CGSize(width: 0, height: 1.5),
             blur: 3.0,
-            color: NSColor.black.withAlphaComponent(0.26).cgColor
+            color: srgbGray(0, alpha: 0.26)
         )
         ctx.addPath(path)
         ctx.fillPath()
@@ -262,7 +380,7 @@ enum AnnotationRenderer {
         let drawRect = item.frame.standardized
         guard drawRect.width >= 1, drawRect.height >= 1 else { return }
 
-        let ctFont = NSFont.systemFont(ofSize: item.style.fontSize, weight: .semibold) as CTFont
+        let ctFont = makeTextCTFont(size: item.style.fontSize)
 
         ctx.saveGState()
 
@@ -281,7 +399,7 @@ enum AnnotationRenderer {
             ctx.setShadow(
                 offset: CGSize(width: 0, height: 2),
                 blur: 6,
-                color: NSColor.black.withAlphaComponent(0.24).cgColor
+                color: srgbGray(0, alpha: 0.24)
             )
             ctx.setFillColor(item.style.color.cgColor)
             ctx.addPath(badgePath)
@@ -299,16 +417,16 @@ enum AnnotationRenderer {
             let cardPath = CGPath(roundedRect: bgRect, cornerWidth: corner, cornerHeight: corner, transform: nil)
             let isDarkText = item.style.color.relativeLuminance < 0.28
             let cardFill = isDarkText
-                ? NSColor(white: 0.97, alpha: 0.88).cgColor
-                : NSColor(white: 0.09, alpha: 0.78).cgColor
+                ? srgbGray(0.97, alpha: 0.88)
+                : srgbGray(0.09, alpha: 0.78)
             let borderStroke = isDarkText
-                ? NSColor.black.withAlphaComponent(0.12).cgColor
-                : NSColor.white.withAlphaComponent(0.18).cgColor
+                ? srgbGray(0, alpha: 0.12)
+                : srgbGray(1, alpha: 0.18)
 
             ctx.setShadow(
                 offset: CGSize(width: 0, height: 2),
                 blur: 6,
-                color: NSColor.black.withAlphaComponent(0.25).cgColor
+                color: srgbGray(0, alpha: 0.25)
             )
             ctx.setFillColor(cardFill)
             ctx.addPath(cardPath)
@@ -325,42 +443,21 @@ enum AnnotationRenderer {
         }
 
         // 使用纯 CoreText 在 CGContext 上绘制多行文字，100% 线程安全（导出在后台线程调用），
-        // 避免后台线程操作 AppKit NSGraphicsContext / TextKit 引起的竞态或偶发崩溃
-        var lineBreak = CTLineBreakMode.byWordWrapping
-        var lineSpacing: CGFloat = 2.0
-        let paragraphStyle = withUnsafePointer(to: &lineBreak) { breakPtr in
-            withUnsafePointer(to: &lineSpacing) { spacingPtr in
-                let settings = [
-                    CTParagraphStyleSetting(
-                        spec: .lineBreakMode,
-                        valueSize: MemoryLayout<CTLineBreakMode>.size,
-                        value: breakPtr
-                    ),
-                    CTParagraphStyleSetting(
-                        spec: .minimumLineSpacing,
-                        valueSize: MemoryLayout<CGFloat>.size,
-                        value: spacingPtr
-                    ),
-                    CTParagraphStyleSetting(
-                        spec: .maximumLineSpacing,
-                        valueSize: MemoryLayout<CGFloat>.size,
-                        value: spacingPtr
-                    )
-                ]
-                return CTParagraphStyleCreate(settings, settings.count)
-            }
-        }
-
+        // 避免后台线程操作 AppKit NSGraphicsContext / NSFont 引起的竞态或死锁
+        let paragraphStyle = makeTextParagraphStyle()
         let attributes: [CFString: Any] = [
             kCTFontAttributeName: ctFont,
             kCTForegroundColorAttributeName: textCGColor,
             kCTParagraphStyleAttributeName: paragraphStyle
         ]
-        let attributed = CFAttributedStringCreate(
+        guard let attributed = CFAttributedStringCreate(
             kCFAllocatorDefault,
             text as CFString,
             attributes as CFDictionary
-        )!
+        ) else {
+            ctx.restoreGState()
+            return
+        }
         let framesetter = CTFramesetterCreateWithAttributedString(attributed)
 
         // 切入局部 y 向上坐标系（左下为原点，顶部对应 drawRect.minY），使 CoreText 正向绘制
@@ -372,7 +469,7 @@ enum AnnotationRenderer {
             ctx.setShadow(
                 offset: CGSize(width: 0, height: 1.0),
                 blur: 2.8,
-                color: NSColor.black.withAlphaComponent(0.40).cgColor
+                color: srgbGray(0, alpha: 0.40)
             )
         }
 
@@ -399,10 +496,10 @@ enum AnnotationRenderer {
             ctx.addPath(path)
             ctx.clip()
 
-            ctx.setFillColor(NSColor(srgbRed: 0.09, green: 0.10, blue: 0.12, alpha: 1.0).cgColor)
+            ctx.setFillColor(CGColor(srgbRed: 0.09, green: 0.10, blue: 0.12, alpha: 1.0))
             ctx.fill(localRect)
 
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.06).cgColor)
+            ctx.setStrokeColor(srgbGray(1, alpha: 0.06))
             ctx.setLineWidth(1.0)
             let step: CGFloat = 10
             var offset = -localRect.height
@@ -482,11 +579,11 @@ enum AnnotationRenderer {
             ctx.addPath(outside)
             ctx.clip(using: .evenOdd)
         }
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.55).cgColor)
+        ctx.setFillColor(srgbGray(0, alpha: 0.55))
         ctx.fill(fullSelection)
         ctx.restoreGState()
 
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.42).cgColor)
+        ctx.setStrokeColor(srgbGray(1, alpha: 0.42))
         ctx.setLineWidth(1.0)
         for spot in spotlights {
             let rect = spot.frame.standardized
@@ -516,13 +613,13 @@ enum AnnotationRenderer {
         ctx.setShadow(
             offset: CGSize(width: 0, height: 1.5),
             blur: 3.5,
-            color: NSColor.black.withAlphaComponent(0.32).cgColor
+            color: srgbGray(0, alpha: 0.32)
         )
         ctx.setFillColor(item.style.color.cgColor)
         ctx.fillEllipse(in: circleRect)
         ctx.setShadow(offset: .zero, blur: 0, color: nil)
 
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+        ctx.setStrokeColor(srgbGray(1, alpha: 0.95))
         ctx.setLineWidth(2.0)
         ctx.strokeEllipse(in: circleRect)
 
@@ -530,17 +627,20 @@ enum AnnotationRenderer {
             ? CGColor(srgbRed: 0.12, green: 0.12, blue: 0.12, alpha: 1.0)
             : CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
         let fontSize: CGFloat = number >= 10 ? 12.5 : 14.5
-        let ctFont = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold) as CTFont
+        let ctFont = makeCounterCTFont(size: fontSize)
 
         let attrs: [CFString: Any] = [
             kCTFontAttributeName: ctFont,
             kCTForegroundColorAttributeName: textCGColor
         ]
-        let attributed = CFAttributedStringCreate(
+        guard let attributed = CFAttributedStringCreate(
             kCFAllocatorDefault,
             "\(number)" as CFString,
             attrs as CFDictionary
-        )!
+        ) else {
+            ctx.restoreGState()
+            return
+        }
         let line = CTLineCreateWithAttributedString(attributed)
         let glyphBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
 
@@ -621,9 +721,9 @@ enum BeautifyRenderer {
             ctx.setShadow(
                 offset: CGSize(width: 0, height: 14),
                 blur: 28,
-                color: NSColor.black.withAlphaComponent(0.32).cgColor
+                color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.32)
             )
-            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
             ctx.addPath(cardPath)
             ctx.fillPath()
             ctx.restoreGState()
@@ -665,8 +765,8 @@ enum BeautifyRenderer {
         ctx.clip()
         // 一律用暗色发丝线：亮色描边叠在截图内容边缘上，在深色内容上就是一圈白边
         let borderColor = config.darkWindowHeader
-            ? NSColor.black.withAlphaComponent(0.35).cgColor
-            : NSColor.black.withAlphaComponent(0.12).cgColor
+            ? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.35)
+            : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.12)
         ctx.setStrokeColor(borderColor)
         ctx.setLineWidth(1.0)
         ctx.addPath(cardPath)
@@ -743,8 +843,8 @@ enum BeautifyRenderer {
 
         // 底部分割发丝线
         let separator = isDark
-            ? NSColor.black.withAlphaComponent(0.45).cgColor
-            : NSColor.black.withAlphaComponent(0.10).cgColor
+            ? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.45)
+            : CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.10)
         ctx.setFillColor(separator)
         ctx.fill(CGRect(x: headerRect.minX, y: headerRect.maxY - 0.5, width: headerRect.width, height: 0.5))
 

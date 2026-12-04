@@ -469,14 +469,30 @@ struct Annotation: Identifiable, Equatable, Sendable {
         )
     }
 
-    /// 将标注从旧包围盒线性缩放到新包围盒（支持矢量路径与矩形同步缩放）
+    /// 将标注从旧包围盒线性缩放到新包围盒（支持矢量路径、文字字号与矩形同步缩放）
     func scaled(to newFrame: CGRect) -> Annotation {
         var copy = self
         let target = newFrame.standardized
         let old = effectiveBounds
         copy.frame = target
 
-        if !points.isEmpty {
+        if kind == .text, old.height > 1 {
+            // 拖拽文字四角时按高度比例同步调整字号并重算 CoreText 包围盒，避免缩小丢字或放大变空壳
+            let ratio = target.height / old.height
+            let scaledFont = min(64.0, max(11.0, (style.fontSize * ratio).rounded()))
+            copy.style.fontSize = scaledFont
+            if let text = copy.text, !text.isEmpty {
+                let measured = AnnotationRenderer.measureTextSize(
+                    text: text,
+                    fontSize: scaledFont,
+                    maxWidth: max(target.width, 40)
+                )
+                copy.frame = CGRect(
+                    origin: target.origin,
+                    size: CGSize(width: max(target.width, measured.width), height: max(target.height, measured.height))
+                )
+            }
+        } else if !points.isEmpty {
             let scaleX = old.width > 0.001 ? target.width / old.width : 1.0
             let scaleY = old.height > 0.001 ? target.height / old.height : 1.0
             copy.points = points.map { pt in

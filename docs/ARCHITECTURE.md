@@ -18,6 +18,11 @@
                                                                ┌────────▼────────┐
                                                                │ ExportService    │ 合成 PNG → 剪贴板/文件
                                                                └─────────────────┘
+                                                                        ▲ 长图包装成虚拟屏幕快照
+                     ⌘L / ⌃⇧L ┌──────────────────────┐  SCStream 帧    │
+           OverlayController ─▶│ ScrollCaptureSession │ ── 实时拼接 ────┘
+                               │  边框 · 预览列 · 提示条 │
+                               └──────────────────────┘
 ```
 
 ## 2. 模块职责
@@ -65,6 +70,21 @@ selected / annotating ──回车/⌘C/⌘S──▶ exporting ──▶ 关闭
   - 性能原则：随鼠标每帧变化的元素一律做成图层，禁止在 `draw(_:)` 中整屏重绘
   - ⚠️ 不要把底图作为 `CanvasView` 的子图层：子图层永远盖在 `draw(_:)` 输出之上
 - `MagnifierView`：从冻结图采样，最近邻放大，显示坐标与颜色
+
+### ScrollCapture（长截图）
+
+详细设计见 [SCROLL_CAPTURE.md](SCROLL_CAPTURE.md)。
+
+- `ScrollFrameStream`：`SCStream` 只采集选区，排除截墨自身窗口；拼接在采集回调的串行队列上完成。方向未定时同时尝试纵向与转置后的横向，先出现位移的方向胜出；横向帧用 vImage 转置后复用同一个拼接器
+- `RowSignature` + `ScrollOffsetEstimator`（纯函数，可单测）：逐行哈希，固定栏检测，锚点投票 + 逐行验证
+- `ScrollStitcher`（可单测）：内容坐标模型（可为负，支持往上补内容），来回滚不拼乱；吸顶 / 吸底栏只保留一份；512 行分块存储；`ScrollbarResidueCleaner` 多帧投票去掉右边缘滚动条残留
+- `ScrollCaptureSession`：准备 → 拼接中 → 生成成品 → 结束；任何阶段 Esc 都能退出
+- `AutoScroller` + `AutoScrollPolicy`（策略可单测）：按空格向选区发送像素级 `CGEvent` 滚轮事件（需要辅助功能权限），对不上时减速，持续无新内容自动完成；用户自己滚动或指针移出选区即让出控制权
+- 长图标注：`LongImageEditor` 把 `CanvasView` 以文档模式（`documentMode: true`）放进可滚动窗口：选区固定为整张图，工具条停靠在 `visibleRect` 内，滚轮交给滚动视图、`⌥` + 滚轮调参数，图像按 4096px 切片显示
+- 长图贴图：`PinnedScreenshotWindow` 对超长图按宽度适配、窗口限高，用图层 `contentsRect` 显示可见区域，滚轮平移、`⌘` + 滚轮缩放
+- 覆盖层在首帧到达前一直盖着（`OverlayController.present(onLongCapture:)` 不自动关闭），
+  之后 `dismissAll(fadeDuration:)` 淡出，冻结画面原地溶解成实时桌面
+- 成品包装成 `CaptureSnapshot`（屏幕大小 = 长图大小，选区 = 整张图），直接复用 `handleExport`，`ExportService` 无需改动
 
 ### Annotation
 

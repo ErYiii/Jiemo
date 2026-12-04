@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+@preconcurrency import ScreenCaptureKit
 
 /// 截图会话协调器：负责权限校验、并发抓屏、覆盖层呈现、导出、悬浮快捷卡片、贴图置顶与二次标注
 @MainActor
@@ -8,6 +9,12 @@ final class CaptureCoordinator {
     private let preferences: PreferencesStore
     private let overlayController = OverlayController()
     private var isCapturing: Bool = false
+    /// 进行中的长截图会话（同一时间最多一个）
+    private var scrollSession: ScrollCaptureSession?
+    /// 当前打开的长图标注窗口（同一时间只开一个）
+    private var longImageEditor: LongImageEditor?
+    /// 长截图选区的最小边长（pt）：太小的选区既滚不动也拼不出有意义的长图
+    private static let minimumScrollSelectionSide: CGFloat = 48
     /// 最近一次截图的可重新标注会话（空闲后自动压缩为无损 PNG，不长期占用整屏位图内存）
     private var lastEditableSession: ReopenableCapture?
     /// 刚截完时保留位图的时长：这段时间内二次标注 / 贴图秒开，之后压缩
@@ -18,6 +25,9 @@ final class CaptureCoordinator {
 
     /// 是否存在可供二次标注或贴图的最近一次截图
     var hasLastEditableSession: Bool { lastEditableSession != nil }
+
+    /// 是否正在长截图
+    var isScrollCapturing: Bool { scrollSession != nil }
 
     init(preferences: PreferencesStore) {
         self.preferences = preferences
@@ -30,8 +40,11 @@ final class CaptureCoordinator {
     func startRegionCapture(
         preselectedRegion: LastCaptureRegion? = nil,
         forceAnnotateInPlace: Bool = false,
+        launchesScrollCapture: Bool = false,
         waitForMenuDismiss: Bool = false
     ) {
+        // 长截图进行中：其它截图快捷键一律忽略，避免冻结画面盖住正在滚动的页面
+        guard scrollSession == nil else { return }
         // 如果覆盖层正在显示，再次按快捷键则先安全关闭
         if overlayController.isActive {
             overlayController.dismissAll()
@@ -85,6 +98,13 @@ final class CaptureCoordinator {
                             overrideAction: nil
                         )
                     },
+                    onCopy: { snapshot, document in
+                        self.handleExport(
+                            snapshot: snapshot,
+                            document: document,
+                            overrideAction: .copyOnly
+                        )
+                    },
                     onSave: { snapshot, document in
                         self.handleExport(
                             snapshot: snapshot,
@@ -95,7 +115,13 @@ final class CaptureCoordinator {
                     onPin: { snapshot, document in
                         self.handlePin(snapshot: snapshot, document: document)
                     },
+                    launchesScrollCapture: launchesScrollCapture,
+                    onLongCapture: { snapshot, document in
+                        self.beginScrollCapture(snapshot: snapshot, document: document)
+                    },
                     onCancel: {
+                        // 长截图启动阶段（覆盖层还在）按 Esc：一并取消
+                        self.scrollSession?.cancel()
                         AppLogger.overlay.debug("用户取消了本次截图")
                     }
                 )
@@ -118,6 +144,10 @@ final class CaptureCoordinator {
     /// 覆盖层是 `.screenSaver` 级别的全屏窗口，屏幕几何一变它就与真实屏幕错位，
     /// 留着只会挡住桌面；直接关闭最安全，用户重新按快捷键即可。
     func cancelActiveSession(reason: String) {
+        if let scrollSession {
+            AppLogger.capture.info("\(reason, privacy: .public)，取消长截图")
+            scrollSession.cancel()
+        }
         guard overlayController.isActive else { return }
         AppLogger.overlay.info("\(reason, privacy: .public)，自动关闭截图覆盖层")
         overlayController.dismissAll()
@@ -125,6 +155,7 @@ final class CaptureCoordinator {
 
     /// 重新打开最近一次截图进入原地标注与 macOS 外观美化
     func annotateLastCapture() {
+        guard scrollSession == nil else { return }
         guard let session = lastEditableSession else {
             HUDToastPresenter.shared.show(
                 icon: "info.circle.fill",
@@ -138,6 +169,7 @@ final class CaptureCoordinator {
 
     /// 将最近一次截图直接贴图置顶到桌面
     func pinLastCapture() {
+        guard scrollSession == nil else { return }
         guard let session = lastEditableSession else {
             HUDToastPresenter.shared.show(
                 icon: "info.circle.fill",
@@ -162,18 +194,16 @@ final class CaptureCoordinator {
     }
 
     private func reopenForAnnotation(session: ReopenableCapture) {
-        guard let snapshot = session.snapshot() else {
+        guard let rawSnapshot = session.snapshot() else {
             showSessionUnavailableToast()
             return
         }
-        // 外接显示器拔出后原坐标已落在屏幕外，若强行创建全屏覆盖层会出现看不见的幽灵面板
-        let activeDisplayIDs: Set<CGDirectDisplayID> = Set(
-            NSScreen.screens.compactMap { screen in
-                (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
-                    .map { CGDirectDisplayID($0.uint32Value) }
-            }
-        )
-        guard activeDisplayIDs.contains(snapshot.id) else {
+        // 核查原显示器当前是否仍在且分辨率未变；若仅显示器排列位移则按当前 screen.frame 适配
+        let currentScreen = NSScreen.screens.first { screen in
+            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+                .map { CGDirectDisplayID($0.uint32Value) == rawSnapshot.id } ?? false
+        }
+        guard let currentScreen else {
             HUDToastPresenter.shared.show(
                 icon: "exclamationmark.triangle.fill",
                 title: "原显示器已断开",
@@ -182,6 +212,24 @@ final class CaptureCoordinator {
             )
             return
         }
+        guard abs(currentScreen.frame.width - rawSnapshot.screenFrameAppKit.width) < 1,
+              abs(currentScreen.frame.height - rawSnapshot.screenFrameAppKit.height) < 1 else {
+            HUDToastPresenter.shared.show(
+                icon: "exclamationmark.triangle.fill",
+                title: "显示器分辨率已变化",
+                subtitle: "原截图尺寸与当前屏幕不一致，请重新截图",
+                duration: 2.4
+            )
+            return
+        }
+        let snapshot = CaptureSnapshot(
+            id: rawSnapshot.id,
+            screenFrameAppKit: currentScreen.frame,
+            displayBoundsTopLeft: CGDisplayBounds(rawSnapshot.id),
+            backingScaleFactor: rawSnapshot.backingScaleFactor,
+            image: rawSnapshot.image,
+            windows: rawSnapshot.windows
+        )
 
         let document = session.document
         QuickPreviewPresenter.shared.dismissImmediately()
@@ -193,6 +241,9 @@ final class CaptureCoordinator {
             forceAnnotateInPlace: true,
             onConfirm: { snap, doc in
                 self.handleExport(snapshot: snap, document: doc, overrideAction: nil)
+            },
+            onCopy: { snap, doc in
+                self.handleExport(snapshot: snap, document: doc, overrideAction: .copyOnly)
             },
             onSave: { snap, doc in
                 self.handleExport(snapshot: snap, document: doc, overrideAction: .saveOnly)
@@ -208,6 +259,8 @@ final class CaptureCoordinator {
 
     /// 截取当前鼠标所在显示器的全屏画面并按默认动作导出
     func startFullScreenCapture(waitForMenuDismiss: Bool = false) {
+        // 长截图进行中：忽略其它截图入口，避免打断当前滚动采集
+        guard scrollSession == nil else { return }
         let hadOverlay = overlayController.isActive
         if hadOverlay {
             overlayController.dismissAll()
@@ -273,7 +326,181 @@ final class CaptureCoordinator {
         )
     }
 
+    // MARK: - 长截图
+
+    /// 长截图入口（快捷键 / 菜单栏）：先框选，松手即开始滚动拼接；正在长截图时再按一次则完成
+    func startScrollCapture(waitForMenuDismiss: Bool = false) {
+        if let scrollSession {
+            scrollSession.finish()
+            return
+        }
+        startRegionCapture(launchesScrollCapture: true, waitForMenuDismiss: waitForMenuDismiss)
+    }
+
+    /// 菜单栏直接取消进行中的长截图
+    func cancelScrollCapture() {
+        scrollSession?.cancel()
+    }
+
+    /// 从覆盖层选区进入长截图
+    ///
+    /// 覆盖层此时仍盖在屏幕上：长截图会话先在它下面摆好选区边框并启动采集（采集排除截墨自己的窗口），
+    /// 拿到第一帧实时画面后才让覆盖层淡出，冻结画面「溶解」成真实桌面，中间没有跳变。
+    private func beginScrollCapture(snapshot: CaptureSnapshot, document: AnnotationDocument) {
+        guard scrollSession == nil else { return }
+
+        let scale = max(snapshot.backingScaleFactor, 1)
+        let selection = Self.pixelAligned(document.selection.standardized, scale: scale)
+        guard selection.width >= Self.minimumScrollSelectionSide,
+              selection.height >= Self.minimumScrollSelectionSide else {
+            overlayController.dismissAll()
+            HUDToastPresenter.shared.show(
+                icon: "info.circle.fill",
+                title: "选区太小，无法长截图",
+                subtitle: "请框选要滚动的页面区域"
+            )
+            return
+        }
+
+        // 若用户选择「保留屏幕原色」且目标屏幕为广色域（如 Display P3），则按 P3 采集，与普通截图色彩保持一致
+        let wantsNativeColor = preferences.exportColorProfile.outputColorSpace == nil
+        let usesDisplayP3 = wantsNativeColor && CGDisplayCopyColorSpace(snapshot.id).isWideGamutRGB
+
+        let context = ScrollCaptureContext(
+            displayID: snapshot.id,
+            screenFrameAppKit: snapshot.screenFrameAppKit,
+            backingScale: scale,
+            selection: selection,
+            usesDisplayP3: usesDisplayP3,
+            frameRate: Self.maximumFrameRate(displayID: snapshot.id)
+        )
+        // 长截图固定关闭外观美化：长图编辑器不支持美化预览，且超长图离屏阴影耗时极长
+        let beautify = BeautifyConfig()
+        let session = ScrollCaptureSession(context: context)
+        scrollSession = session
+        session.onEnd = { [weak self, weak session] (reason: ScrollCaptureSession.EndReason) in
+            guard let self else { return }
+            if self.scrollSession === session {
+                self.scrollSession = nil
+            }
+            switch reason {
+            case .finished(let image, let previewRect):
+                self.exportScrollCapture(
+                    image: image,
+                    context: context,
+                    beautify: beautify,
+                    previewRectGlobal: previewRect,
+                    axis: session?.axis ?? .vertical,
+                    session: session
+                )
+            case .cancelled:
+                self.overlayController.dismissAll()
+                AppLogger.capture.debug("用户取消了长截图")
+            case .failed(let error):
+                self.overlayController.dismissAll()
+                // 采集被系统拒绝（授权被撤销、签名变化导致授权记录失效）：与其它截图入口一样走权限引导
+                let isUserDeclined = (error as? SCStreamError)?.code == .userDeclined
+                guard !isUserDeclined, PermissionService.hasScreenCapturePermission() else {
+                    PermissionService.recordCaptureDenied()
+                    self.onRequestPermissionGuide?()
+                    return
+                }
+                HUDToastPresenter.shared.show(
+                    icon: "exclamationmark.triangle.fill",
+                    title: "长截图失败",
+                    subtitle: error.localizedDescription
+                )
+            }
+        }
+        session.start(onLive: { [weak self] in
+            self?.overlayController.dismissAll(fadeDuration: 0.2)
+        })
+    }
+
+    /// 把长图包装成一张「虚拟屏幕」快照，直接复用现有导出链路（美化、剪贴板、保存、预览卡片）
+    private func exportScrollCapture(
+        image: CGImage,
+        context: ScrollCaptureContext,
+        beautify: BeautifyConfig,
+        previewRectGlobal: CGRect?,
+        axis: ScrollAxis,
+        session: ScrollCaptureSession?
+    ) {
+        let scale = context.backingScale
+        let sizePt = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
+        let snapshot = CaptureSnapshot(
+            id: context.displayID,
+            screenFrameAppKit: CGRect(origin: context.screenFrameAppKit.origin, size: sizePt),
+            displayBoundsTopLeft: CGRect(origin: .zero, size: sizePt),
+            backingScaleFactor: scale,
+            image: image,
+            windows: []
+        )
+        let document = AnnotationDocument(
+            selection: CGRect(origin: .zero, size: sizePt),
+            items: [],
+            beautify: beautify
+        )
+
+        // 飞入动画的起点：纵向取预览列顶部一段，横向取预览带左侧一段，与卡片展示区域严格同比例
+        var flightSource: CGRect?
+        if let rect = previewRectGlobal, rect.width > 0, rect.height > 0 {
+            let visible = QuickPreviewGeometry.longImageVisiblePixelSize(
+                CGSize(width: image.width, height: image.height)
+            )
+            if axis == .horizontal {
+                let width = min(rect.width, rect.height * visible.width / max(visible.height, 1))
+                flightSource = CGRect(x: rect.minX, y: rect.minY, width: width, height: rect.height)
+            } else {
+                let height = min(rect.height, rect.width * visible.height / max(visible.width, 1))
+                flightSource = CGRect(x: rect.minX, y: rect.maxY - height, width: rect.width, height: height)
+            }
+        }
+
+        handleExport(
+            snapshot: snapshot,
+            document: document,
+            overrideAction: nil,
+            longCapture: LongCaptureExport(
+                sourceRectGlobal: beautify.isEnabled ? nil : flightSource,
+                onExportSucceeded: { [weak session] in
+                    session?.closeRemainingUI()
+                },
+                onExportFailed: { [weak session] in
+                    session?.closeRemainingUI()
+                }
+            )
+        )
+    }
+
+    /// 显示器的最高刷新率（ProMotion 为 120），找不到时按 60
+    private static func maximumFrameRate(displayID: CGDirectDisplayID) -> Int {
+        let screen = NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+        }
+        return screen?.maximumFramesPerSecond ?? 60
+    }
+
+    /// 选区对齐到整像素：采集输出尺寸必须是整数像素，否则首帧和后续帧会有亚像素偏差
+    private static func pixelAligned(_ rect: CGRect, scale: CGFloat) -> CGRect {
+        let minX = (rect.minX * scale).rounded() / scale
+        let minY = (rect.minY * scale).rounded() / scale
+        let maxX = (rect.maxX * scale).rounded() / scale
+        let maxY = (rect.maxY * scale).rounded() / scale
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
     // MARK: - 全异步零卡顿导出、快捷卡片与桌面贴图
+
+    /// 长截图导出与普通截图的差异
+    private struct LongCaptureExport {
+        /// 飞入预览卡片的起点（预览列位置）；nil 时卡片直接滑入
+        let sourceRectGlobal: CGRect?
+        /// 导出成功、即将展示预览卡片或提示时调用（收起预览列或关闭长图编辑器）
+        let onExportSucceeded: () -> Void
+        /// 导出失败时调用（收起预览列或恢复长图编辑器，绝不丢弃用户标注）
+        let onExportFailed: () -> Void
+    }
 
     private func handlePin(snapshot: CaptureSnapshot, document: AnnotationDocument) {
         preferences.lastCaptureRegion = LastCaptureRegion(
@@ -309,30 +536,38 @@ final class CaptureCoordinator {
                     return (composed, pngData)
                 }.value
 
-                // 贴图默认出现在选区所在物理位置，视觉无缝衔接
+                // 用选区/卡片在 AppKit 全局坐标中的完整矩形定位屏幕与中心，防止美化负边距飞去副屏
                 let cardTopLeft = document.beautify.isEnabled
                     ? document.beautify.previewFrameRect(for: document.selection)
                     : document.selection
-                let appKitOrigin = CGPoint(
+                let anchorRectAppKit = CGRect(
                     x: snapshot.screenFrameAppKit.minX + cardTopLeft.minX,
-                    y: snapshot.screenFrameAppKit.maxY - cardTopLeft.maxY
+                    y: snapshot.screenFrameAppKit.maxY - cardTopLeft.maxY,
+                    width: cardTopLeft.width,
+                    height: cardTopLeft.height
                 )
 
                 PinWindowManager.shared.pin(
                     image: prepared.image,
                     pngData: prepared.pngData,
                     backingScale: snapshot.backingScaleFactor,
-                    initialOrigin: appKitOrigin,
+                    anchorRect: anchorRectAppKit,
                     onReannotate: { [weak self] in
                         self?.reopenForAnnotation(session: session)
                     },
-                    onSave: { image, data in
-                        Self.saveWithFeedback(
+                    onSave: { image, data, completion in
+                        Self.saveWithFeedbackAsync(
                             pngData: data,
                             directory: saveDirectory,
                             template: fileNameTemplate,
-                            pixelSize: CGSize(width: image.width, height: image.height)
+                            pixelSize: CGSize(width: image.width, height: image.height),
+                            completion: completion
                         )
+                    },
+                    onClosed: { [weak self] in
+                        if self?.lastEditableSession !== session {
+                            session.discard()
+                        }
                     }
                 )
             } catch {
@@ -349,19 +584,27 @@ final class CaptureCoordinator {
     private func handleExport(
         snapshot: CaptureSnapshot,
         document: AnnotationDocument,
-        overrideAction: DefaultExportAction?
+        overrideAction: DefaultExportAction?,
+        longCapture: LongCaptureExport? = nil
     ) {
-        // 记住本次选区与可编辑会话，供“重截上次区域”与“二次标注/贴图”使用
-        preferences.lastCaptureRegion = LastCaptureRegion(
-            displayID: snapshot.id,
-            rect: document.selection
-        )
-        let session = ReopenableCapture(
-            snapshot: snapshot,
-            document: document,
-            compressAfter: Self.lastSessionBitmapLifetime
-        )
-        lastEditableSession = session
+        // 记住本次选区与可编辑会话，供“重截上次区域”与“二次标注/贴图”使用。
+        // 长截图不记录，且不应覆盖清空上一次普通截图的可编辑会话
+        let session: ReopenableCapture?
+        if longCapture == nil {
+            preferences.lastCaptureRegion = LastCaptureRegion(
+                displayID: snapshot.id,
+                rect: document.selection
+            )
+            let created = ReopenableCapture(
+                snapshot: snapshot,
+                document: document,
+                compressAfter: Self.lastSessionBitmapLifetime
+            )
+            session = created
+            lastEditableSession = created
+        } else {
+            session = nil
+        }
 
         let action = overrideAction ?? preferences.defaultExportAction
         let saveDirectory = preferences.saveDirectoryURL
@@ -379,12 +622,24 @@ final class CaptureCoordinator {
             )
             : document.selection
         let screenFrame = snapshot.screenFrameAppKit
-        let sourceRectGlobal = CGRect(
-            x: screenFrame.minX + localSourceRect.minX,
-            y: screenFrame.maxY - localSourceRect.maxY,
-            width: localSourceRect.width,
-            height: localSourceRect.height
-        )
+        let sourceRectGlobal: CGRect?
+        if let longCapture {
+            sourceRectGlobal = longCapture.sourceRectGlobal
+        } else {
+            sourceRectGlobal = CGRect(
+                x: screenFrame.minX + localSourceRect.minX,
+                y: screenFrame.maxY - localSourceRect.maxY,
+                width: localSourceRect.width,
+                height: localSourceRect.height
+            )
+        }
+        let isLongImage = longCapture != nil
+        let onExportSucceeded = longCapture?.onExportSucceeded
+        let onExportFailed = longCapture?.onExportFailed
+        // 长图二次标注同样用 ReopenableCapture 延时无损压缩，避免预览/贴图闭包常驻数百 MB 原始位图
+        let longSession: ReopenableCapture? = isLongImage
+            ? ReopenableCapture(snapshot: snapshot, document: document, compressAfter: Self.pinSessionBitmapLifetime)
+            : nil
 
         // 图像合成、PNG 压缩与磁盘写入全在后台线程完成，覆盖层关闭后主线程 0ms 零阻塞
         Task { [weak self] in
@@ -402,6 +657,7 @@ final class CaptureCoordinator {
                 if playSound {
                     NSSound(named: NSSound.Name("Pop"))?.play()
                 }
+                onExportSucceeded?()
 
                 if showQuickCard {
                     let badge: String
@@ -413,14 +669,19 @@ final class CaptureCoordinator {
                     }
 
                     // 后台预生成卡片缩略图，避免主线程同步高质量缩放 4K/5K 大图影响飞入起手帧
-                    let cardSize = QuickPreviewGeometry.cardSize(for: outcome.pixelSize)
+                    let displayPixelSize = isLongImage
+                        ? QuickPreviewGeometry.longImageVisiblePixelSize(outcome.pixelSize)
+                        : outcome.pixelSize
+                    let cardSize = QuickPreviewGeometry.cardSize(for: displayPixelSize)
                     let thumbMaxPx = CGSize(
                         width: cardSize.width * max(outcome.backingScale, 2.0),
                         height: cardSize.height * max(outcome.backingScale, 2.0)
                     )
-                    let outcomeImage = outcome.image
+                    let thumbSource = isLongImage
+                        ? QuickPreviewGeometry.topCrop(outcome.image, to: displayPixelSize)
+                        : outcome.image
                     let preRenderedThumb = await Task.detached(priority: .userInitiated) {
-                        QuickPreviewPresenter.makeThumbnail(outcomeImage, maxPixelSize: thumbMaxPx)
+                        QuickPreviewPresenter.makeThumbnail(thumbSource, maxPixelSize: thumbMaxPx)
                     }.value
 
                     let payload = QuickPreviewPayload(
@@ -431,8 +692,9 @@ final class CaptureCoordinator {
                         statusBadge: badge,
                         savedFileURL: outcome.savedFileURL,
                         fileNameTemplate: fileNameTemplate,
-                        canAnnotate: true,
-                        preRenderedThumbnail: preRenderedThumb
+                        canAnnotate: session != nil || longSession != nil,
+                        preRenderedThumbnail: preRenderedThumb,
+                        isLongImage: isLongImage
                     )
 
                     QuickPreviewPresenter.shared.show(
@@ -440,22 +702,53 @@ final class CaptureCoordinator {
                         sourceRectGlobal: sourceRectGlobal,
                         corner: previewCorner,
                         onAnnotate: { [weak self] in
-                            self?.reopenForAnnotation(session: session)
+                            guard let self else { return }
+                            if let session {
+                                self.reopenForAnnotation(session: session)
+                            } else if let longSession {
+                                self.reopenLongImageEditor(session: longSession)
+                            }
                         },
                         onPin: { [weak self] in
                             guard let self else { return }
-                            guard let snap = session.snapshot() else {
-                                self.showSessionUnavailableToast()
-                                return
+                            // 直接复用已合成与编码好的成品实现 0ms 秒出贴图，无需二次解码重合成
+                            if let session {
+                                Self.pinFinishedImage(
+                                    outcome: outcome,
+                                    anchorRect: sourceRectGlobal,
+                                    saveDirectory: saveDirectory,
+                                    fileNameTemplate: fileNameTemplate,
+                                    onReannotate: { [weak self] in
+                                        self?.reopenForAnnotation(session: session)
+                                    },
+                                    onClosed: { [weak self] in
+                                        if self?.lastEditableSession !== session {
+                                            session.discard()
+                                        }
+                                    }
+                                )
+                            } else {
+                                Self.pinFinishedImage(
+                                    outcome: outcome,
+                                    anchorRect: nil,
+                                    saveDirectory: saveDirectory,
+                                    fileNameTemplate: fileNameTemplate,
+                                    onReannotate: longSession.map { captured in
+                                        { [weak self] in self?.reopenLongImageEditor(session: captured) }
+                                    },
+                                    onClosed: {
+                                        longSession?.discard()
+                                    }
+                                )
                             }
-                            self.handlePin(snapshot: snap, document: session.document)
                         },
-                        onSave: {
-                            Self.saveWithFeedback(
+                        onSave: { completion in
+                            Self.saveWithFeedbackAsync(
                                 pngData: outcome.pngData,
                                 directory: saveDirectory,
                                 template: fileNameTemplate,
-                                pixelSize: outcome.pixelSize
+                                pixelSize: outcome.pixelSize,
+                                completion: completion
                             )
                         },
                         onRevealInFinder: { url in
@@ -488,6 +781,7 @@ final class CaptureCoordinator {
                     }
                 }
             } catch {
+                onExportFailed?()
                 AppLogger.export.error("导出截图失败：\(error.localizedDescription, privacy: .public)")
                 HUDToastPresenter.shared.show(
                     icon: "exclamationmark.triangle.fill",
@@ -496,6 +790,156 @@ final class CaptureCoordinator {
                 )
             }
         }
+    }
+
+    // MARK: - 长图标注
+
+    private func reopenLongImageEditor(session: ReopenableCapture) {
+        guard let snapshot = session.snapshot() else {
+            showSessionUnavailableToast()
+            return
+        }
+        openLongImageEditor(snapshot: snapshot, document: session.document)
+    }
+
+    /// 打开长图标注窗口
+    ///
+    /// 已经开着一个时：旧窗口里有未保存的标注就先确认（选「继续编辑」则不打开新的），
+    /// 绝不静默关掉丢标注；旧窗口正在导出时只把它提到前面
+    func openLongImageEditor(snapshot: CaptureSnapshot, document: AnnotationDocument) {
+        if let existing = longImageEditor, !existing.isClosed {
+            existing.bringToFront()
+            existing.requestClose { [weak self] in
+                self?.presentLongImageEditor(snapshot: snapshot, document: document)
+            }
+            return
+        }
+        presentLongImageEditor(snapshot: snapshot, document: document)
+    }
+
+    private func presentLongImageEditor(snapshot: CaptureSnapshot, document: AnnotationDocument) {
+        let editor = LongImageEditor(snapshot: snapshot, document: document, preferences: preferences)
+        editor.onConfirm = { [weak self, weak editor] doc in
+            self?.exportFromLongImageEditor(editor, document: doc, overrideAction: nil)
+        }
+        editor.onCopy = { [weak self, weak editor] doc in
+            self?.exportFromLongImageEditor(editor, document: doc, overrideAction: .copyOnly)
+        }
+        editor.onSave = { [weak self, weak editor] doc in
+            self?.exportFromLongImageEditor(editor, document: doc, overrideAction: .saveOnly)
+        }
+        editor.onPin = { [weak self, weak editor] doc in
+            guard let self, let editor else { return }
+            self.pinLongImage(editor: editor, document: doc)
+        }
+        editor.onClose = { [weak self, weak editor] in
+            guard let self, self.longImageEditor === editor else { return }
+            self.longImageEditor = nil
+        }
+        longImageEditor = editor
+        editor.show()
+    }
+
+    private func exportFromLongImageEditor(
+        _ editor: LongImageEditor?,
+        document: AnnotationDocument,
+        overrideAction: DefaultExportAction?
+    ) {
+        guard let editor else { return }
+        let snapshot = editor.snapshot
+        // 预览卡片从窗口当前可见的那一段飞出；仅导出成功时关闭窗口，失败时恢复编辑态绝不丢标注
+        handleExport(
+            snapshot: snapshot,
+            document: document,
+            overrideAction: overrideAction,
+            longCapture: LongCaptureExport(
+                sourceRectGlobal: document.beautify.isEnabled ? nil : editor.visibleImageRectGlobal,
+                onExportSucceeded: { [weak editor] in editor?.close() },
+                onExportFailed: { [weak editor] in editor?.restoreAfterFailedExport() }
+            )
+        )
+    }
+
+    /// 长图贴图：后台合成带标注的成品成功后再关闭编辑窗口，失败时保留窗口与标注；
+    /// 贴图上的「继续标注」通过 ReopenableCapture 延时无损压缩，避免常驻数百 MB 原图
+    private func pinLongImage(editor: LongImageEditor, document: AnnotationDocument) {
+        let snapshot = editor.snapshot
+        let saveDirectory = preferences.saveDirectoryURL
+        let fileNameTemplate = preferences.fileNameTemplate
+        let outputColorSpace = preferences.exportColorProfile.outputColorSpace
+        let reopenSession = ReopenableCapture(
+            snapshot: snapshot,
+            document: document,
+            compressAfter: Self.pinSessionBitmapLifetime
+        )
+        Task { [weak self, weak editor] in
+            do {
+                let prepared: (image: CGImage, pngData: Data) = try await Task.detached(priority: .userInitiated) {
+                    let composed = try ExportService.composeImage(
+                        snapshot: snapshot, document: document, outputColorSpace: outputColorSpace
+                    )
+                    return (composed, try ExportService.encodePNG(from: composed, backingScale: snapshot.backingScaleFactor))
+                }.value
+                editor?.close()
+                PinWindowManager.shared.pin(
+                    image: prepared.image,
+                    pngData: prepared.pngData,
+                    backingScale: snapshot.backingScaleFactor,
+                    onReannotate: { [weak self] in
+                        self?.reopenLongImageEditor(session: reopenSession)
+                    },
+                    onSave: { image, data, completion in
+                        Self.saveWithFeedbackAsync(
+                            pngData: data,
+                            directory: saveDirectory,
+                            template: fileNameTemplate,
+                            pixelSize: CGSize(width: image.width, height: image.height),
+                            completion: completion
+                        )
+                    },
+                    onClosed: {
+                        reopenSession.discard()
+                    }
+                )
+            } catch {
+                reopenSession.discard()
+                editor?.restoreAfterFailedExport()
+                AppLogger.export.error("长图贴图失败：\(error.localizedDescription, privacy: .public)")
+                HUDToastPresenter.shared.show(
+                    icon: "exclamationmark.triangle.fill",
+                    title: "贴图失败",
+                    subtitle: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    /// 把已导出的成品直接贴到桌面（0ms 秒出贴图，不重复合成编码）
+    private static func pinFinishedImage(
+        outcome: ExportOutcome,
+        anchorRect: CGRect?,
+        saveDirectory: URL,
+        fileNameTemplate: String,
+        onReannotate: (() -> Void)? = nil,
+        onClosed: (() -> Void)? = nil
+    ) {
+        PinWindowManager.shared.pin(
+            image: outcome.image,
+            pngData: outcome.pngData,
+            backingScale: outcome.backingScale,
+            anchorRect: anchorRect,
+            onReannotate: onReannotate,
+            onSave: { image, data, completion in
+                Self.saveWithFeedbackAsync(
+                    pngData: data,
+                    directory: saveDirectory,
+                    template: fileNameTemplate,
+                    pixelSize: CGSize(width: image.width, height: image.height),
+                    completion: completion
+                )
+            },
+            onClosed: onClosed
+        )
     }
 
     /// 截图前撤下预览卡片与提示胶囊，返回之前是否有浮窗在屏幕上
@@ -509,28 +953,36 @@ final class CaptureCoordinator {
         return hadUI
     }
 
-    /// 从预览卡片 / 贴图保存文件；失败时弹出提示（以前静默失败，用户以为已保存）
-    private static func saveWithFeedback(
+    /// 从预览卡片 / 贴图异步后台保存文件，主线程零阻塞；失败时弹出提示
+    private static func saveWithFeedbackAsync(
         pngData: Data,
         directory: URL,
         template: String,
-        pixelSize: CGSize
-    ) -> URL? {
-        do {
-            return try ExportService.saveToFile(
-                pngData: pngData,
-                directory: directory,
-                template: template,
-                pixelSize: pixelSize
-            )
-        } catch {
-            AppLogger.export.error("保存截图失败：\(error.localizedDescription, privacy: .public)")
-            HUDToastPresenter.shared.show(
-                icon: "exclamationmark.triangle.fill",
-                title: "保存失败",
-                subtitle: error.localizedDescription
-            )
-            return nil
+        pixelSize: CGSize,
+        completion: @escaping @MainActor (URL?) -> Void
+    ) {
+        Task.detached(priority: .userInitiated) {
+            do {
+                let url = try ExportService.saveToFile(
+                    pngData: pngData,
+                    directory: directory,
+                    template: template,
+                    pixelSize: pixelSize
+                )
+                await MainActor.run {
+                    completion(url)
+                }
+            } catch {
+                AppLogger.export.error("保存截图失败：\(error.localizedDescription, privacy: .public)")
+                await MainActor.run {
+                    HUDToastPresenter.shared.show(
+                        icon: "exclamationmark.triangle.fill",
+                        title: "保存失败",
+                        subtitle: error.localizedDescription
+                    )
+                    completion(nil)
+                }
+            }
         }
     }
 }

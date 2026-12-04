@@ -18,8 +18,10 @@ final class PinWindowManager {
         pngData: Data,
         backingScale: CGFloat,
         initialOrigin: CGPoint? = nil,
+        anchorRect: CGRect? = nil,
         onReannotate: (() -> Void)? = nil,
-        onSave: @escaping (CGImage, Data) -> URL?
+        onSave: @escaping (CGImage, Data, @escaping @MainActor (URL?) -> Void) -> Void,
+        onClosed: (() -> Void)? = nil
     ) {
         let id = UUID()
         let window = PinnedScreenshotWindow(
@@ -28,8 +30,9 @@ final class PinWindowManager {
             pngData: pngData,
             backingScale: backingScale,
             initialOrigin: initialOrigin,
+            anchorRect: anchorRect,
             onReannotate: { [weak self] in
-                self?.close(id: id)
+                self?.close(id: id, notifyClosed: false)
                 onReannotate?()
             },
             onSave: onSave,
@@ -38,14 +41,16 @@ final class PinWindowManager {
             },
             onCloseAll: { [weak self] in
                 self?.closeAll()
-            }
+            },
+            onClosed: onClosed
         )
         windows[id] = window
         window.orderFrontRegardless()
     }
 
-    func close(id: UUID) {
+    func close(id: UUID, notifyClosed: Bool = true) {
         guard let window = windows.removeValue(forKey: id) else { return }
+        window.teardown(notifyClosed: notifyClosed)
         window.orderOut(nil)
         window.close()
     }
@@ -54,6 +59,7 @@ final class PinWindowManager {
         let all = Array(windows.values)
         windows.removeAll()
         for win in all {
+            win.teardown(notifyClosed: true)
             win.orderOut(nil)
             win.close()
         }
@@ -67,7 +73,8 @@ final class PinWindowManager {
 /// - 滚轮 / 双指滚动平滑缩放（50% ~ 300%）；
 /// - Option + 滚轮调节窗口透明度（25% ~ 100%）；
 /// - 鼠标悬停显示极简毛玻璃操作栏（标注 / 复制 / 保存 / 100% / 关闭）；
-/// - 双击、Esc 或 ⌘W 立即关闭；右键打开完整快捷菜单。
+/// - 双击、Esc 或 ⌘W 立即关闭；右键打开完整快捷菜单；
+/// - 超长图（长截图）按宽度适配、窗口限高，滚轮上下滚动查看，⌘ + 滚轮缩放。
 @MainActor
 final class PinnedScreenshotWindow: NSPanel {
 
@@ -80,10 +87,26 @@ final class PinnedScreenshotWindow: NSPanel {
     private var zoomScale: CGFloat = 1.0
     private var contentOpacity: CGFloat = 1.0
 
-    private let onReannotate: (() -> Void)?
-    private let onSave: (CGImage, Data) -> URL?
-    private let onCloseCallback: () -> Void
-    private let onCloseAllCallback: () -> Void
+    /// 超长图滚动方向：超长竖图上下滚动，超宽横图左右滚动
+    enum LongScrollMode: Equatable {
+        case none
+        case vertical
+        case horizontal
+    }
+
+    private let scrollMode: LongScrollMode
+    /// 超长图模式下滚动轴上的最大窗口尺寸（pt：竖图限高，横图限宽），跨屏时动态跟随当前屏
+    private var maxViewportSpan: CGFloat
+    /// 当前可见区域起始边在（已缩放）内容中的位置（pt）
+    private var viewportOffset: CGFloat = 0
+
+    private var isScrollableLongImage: Bool { scrollMode != .none }
+
+    private var onReannotate: (() -> Void)?
+    private var onSave: ((CGImage, Data, @escaping @MainActor (URL?) -> Void) -> Void)?
+    private var onCloseCallback: (() -> Void)?
+    private var onCloseAllCallback: (() -> Void)?
+    private var onClosedCallback: (() -> Void)?
 
     private var pinView: PinnedContentView?
 
@@ -93,10 +116,12 @@ final class PinnedScreenshotWindow: NSPanel {
         pngData: Data,
         backingScale: CGFloat,
         initialOrigin: CGPoint?,
+        anchorRect: CGRect?,
         onReannotate: (() -> Void)?,
-        onSave: @escaping (CGImage, Data) -> URL?,
+        onSave: @escaping (CGImage, Data, @escaping @MainActor (URL?) -> Void) -> Void,
         onClose: @escaping () -> Void,
-        onCloseAll: @escaping () -> Void
+        onCloseAll: @escaping () -> Void,
+        onClosed: (() -> Void)?
     ) {
         self.pinID = id
         self.cgImage = image
@@ -106,17 +131,17 @@ final class PinnedScreenshotWindow: NSPanel {
         self.onSave = onSave
         self.onCloseCallback = onClose
         self.onCloseAllCallback = onCloseAll
+        self.onClosedCallback = onClosed
 
-        // 截图的真实逻辑尺寸（可能是 826.5pt 这类半点值），不做任何取整或最小值拉伸：
-        // 以前用 max(80, w) × max(60, h) 强制最小尺寸，小截图会被拉宽 / 拉高变形；
-        // 100% 时又把尺寸四舍五入到整点，图像被轻微缩放而发糊
+        // 截图的真实逻辑尺寸（可能是 826.5pt 这类半点值），不做任何取整或最小值拉伸
         let rawSize = CGSize(
             width: CGFloat(image.width) / self.backingScale,
             height: CGFloat(image.height) / self.backingScale
         )
 
         let mouse = NSEvent.mouseLocation
-        let anchorPoint = initialOrigin ?? mouse
+        // 优先用选区中心点匹配目标显示器，防止美化 padding 导致左下角负坐标误落入相邻副屏
+        let anchorPoint = anchorRect.map { CGPoint(x: $0.midX, y: $0.midY) } ?? initialOrigin ?? mouse
         let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorPoint) })
             ?? NSScreen.screens.first(where: { $0.frame.contains(mouse) })
             ?? NSScreen.main
@@ -127,18 +152,49 @@ final class PinnedScreenshotWindow: NSPanel {
         // 若截图超大（如全屏图），初始贴图自动适配至屏幕 72% 以内，避免霸占整屏
         let maxW = visible.width * 0.72
         let maxH = visible.height * 0.72
-        let fitRatio = min(1.0, min(maxW / rawSize.width, maxH / rawSize.height))
-        let initialSize = Self.pixelAlignedSize(
-            CGSize(width: rawSize.width * fitRatio, height: rawSize.height * fitRatio),
-            scale: screenScale
-        )
+        // 超长竖图按宽度适配、窗口限高；超宽横图按高度适配、窗口限宽，避免压成细条看不清
+        let mode: LongScrollMode
+        if Self.isTallImage(rawSize, visibleHeight: visible.height) {
+            mode = .vertical
+        } else if Self.isWideImage(rawSize, visibleWidth: visible.width) {
+            mode = .horizontal
+        } else {
+            mode = .none
+        }
+        let fitRatio: CGFloat
+        let viewportLimit: CGFloat
+        let rawTargetSize: CGSize
+        switch mode {
+        case .vertical:
+            fitRatio = min(1.0, maxW / rawSize.width)
+            viewportLimit = (visible.height * 0.8).rounded()
+            rawTargetSize = CGSize(width: rawSize.width * fitRatio, height: min(rawSize.height * fitRatio, viewportLimit))
+        case .horizontal:
+            fitRatio = min(1.0, maxH / rawSize.height)
+            viewportLimit = (visible.width * 0.8).rounded()
+            rawTargetSize = CGSize(width: min(rawSize.width * fitRatio, viewportLimit), height: rawSize.height * fitRatio)
+        case .none:
+            fitRatio = min(1.0, min(maxW / rawSize.width, maxH / rawSize.height))
+            viewportLimit = 0
+            rawTargetSize = CGSize(width: rawSize.width * fitRatio, height: rawSize.height * fitRatio)
+        }
+        let initialSize = Self.pixelAlignedSize(rawTargetSize, scale: screenScale)
         self.baseLogicalSize = rawSize
         self.initialFitRatio = fitRatio
         self.zoomScale = fitRatio
+        self.scrollMode = mode
+        self.maxViewportSpan = viewportLimit
 
         let origin: CGPoint
-        if let initialOrigin {
-            // 选区所在原位贴图；超出屏幕时推回可见区域，避免贴图一出现就半截在屏幕外
+        if let anchorRect {
+            // 按选区原位居中贴图（缩放时缩向选区中心而非左下角），并推回目标屏可见区域
+            let idealX = anchorRect.midX - initialSize.width * 0.5
+            let idealY = anchorRect.midY - initialSize.height * 0.5
+            origin = CGPoint(
+                x: min(max(idealX, visible.minX), max(visible.minX, visible.maxX - initialSize.width)),
+                y: min(max(idealY, visible.minY), max(visible.minY, visible.maxY - initialSize.height))
+            )
+        } else if let initialOrigin {
             origin = CGPoint(
                 x: min(max(initialOrigin.x, visible.minX), max(visible.minX, visible.maxX - initialSize.width)),
                 y: min(max(initialOrigin.y, visible.minY), max(visible.minY, visible.maxY - initialSize.height))
@@ -175,11 +231,17 @@ final class PinnedScreenshotWindow: NSPanel {
             canReannotate: onReannotate != nil
         )
         view.isAtNaturalSize = abs(fitRatio - 1.0) < 0.0005
-        view.onScrollZoom = { [weak self] delta, isOption, isPrecise in
-            self?.handleScroll(delta: delta, isOption: isOption, isPrecise: isPrecise)
+        view.onScrollZoom = { [weak self] deltaX, deltaY, modifiers, isPrecise, isMomentum in
+            self?.handleScroll(
+                deltaX: deltaX,
+                deltaY: deltaY,
+                modifiers: modifiers,
+                isPrecise: isPrecise,
+                isMomentum: isMomentum
+            )
         }
         view.onDoubleClick = { [weak self] in
-            self?.onCloseCallback()
+            self?.onCloseCallback?()
         }
         view.onAction = { [weak self] action in
             self?.performPinAction(action)
@@ -190,6 +252,49 @@ final class PinnedScreenshotWindow: NSPanel {
 
         contentView = view
         pinView = view
+        if mode != .none {
+            updateViewport(showIndicator: false)
+        }
+    }
+
+    /// 彻底清理贴图视图树、定时器、纹理与闭包，杜绝关闭后内存残留
+    func teardown(notifyClosed: Bool) {
+        pinView?.teardown()
+        pinView = nil
+        contentView = nil
+        onReannotate = nil
+        onSave = nil
+        onCloseCallback = nil
+        onCloseAllCallback = nil
+        let closed = onClosedCallback
+        onClosedCallback = nil
+        if notifyClosed {
+            closed?()
+        }
+    }
+
+    /// 高度显著超过屏幕高度（或高宽比 > 1.8 且超过 0.85 屏高）的竖长图，按超长竖图滚动查看
+    nonisolated static func isTallImage(_ size: CGSize, visibleHeight: CGFloat) -> Bool {
+        guard size.width > 0, size.height > visibleHeight * 0.85 else { return false }
+        return size.height / size.width > 1.8 || size.height > visibleHeight * 1.4
+    }
+
+    /// 宽度显著超过屏幕宽度（或宽高比 > 1.8 且超过 0.85 屏宽）的超宽横图，按超宽横图滚动查看
+    nonisolated static func isWideImage(_ size: CGSize, visibleWidth: CGFloat) -> Bool {
+        guard size.height > 0, size.width > visibleWidth * 0.85 else { return false }
+        return size.width / size.height > 1.8 || size.width > visibleWidth * 1.4
+    }
+
+    override func orderFrontRegardless() {
+        super.orderFrontRegardless()
+        switch scrollMode {
+        case .vertical:
+            pinView?.showHint("滚动查看 · ⌘ + 滚轮缩放", duration: 2.2)
+        case .horizontal:
+            pinView?.showHint("横向滚动查看 · ⌘ + 滚轮缩放", duration: 2.2)
+        case .none:
+            break
+        }
     }
 
     override var canBecomeKey: Bool { true }
@@ -198,13 +303,27 @@ final class PinnedScreenshotWindow: NSPanel {
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.keyCode == 53 {
-            onCloseCallback()
+            onCloseCallback?()
             return
+        }
+        if isScrollableLongImage, flags.isDisjoint(with: [.command, .option, .control]) {
+            let page = max(40, (scrollMode == .horizontal ? frame.width : frame.height) - 60)
+            switch event.keyCode {
+            case 125 where scrollMode == .vertical: scrollViewport(by: 60); return            // ↓
+            case 126 where scrollMode == .vertical: scrollViewport(by: -60); return           // ↑
+            case 124 where scrollMode == .horizontal: scrollViewport(by: 60); return          // →
+            case 123 where scrollMode == .horizontal: scrollViewport(by: -60); return         // ←
+            case 121, 49: scrollViewport(by: flags.contains(.shift) ? -page : page); return   // PageDown / 空格
+            case 116: scrollViewport(by: -page); return                                       // PageUp
+            case 119: scrollViewport(by: .greatestFiniteMagnitude); return                    // End
+            case 115: scrollViewport(by: -.greatestFiniteMagnitude); return                   // Home
+            default: break
+            }
         }
         if flags.contains(.command) {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "w":
-                onCloseCallback()
+                onCloseCallback?()
                 return
             case "c":
                 performPinAction(.copy)
@@ -232,7 +351,30 @@ final class PinnedScreenshotWindow: NSPanel {
     ///
     /// 触控板一次轻扫会连发几十个精细滚动事件，不能每个事件固定缩放一档（会瞬间冲到上限），
     /// 改为按滚动量指数缩放：鼠标滚轮每格约 6%，触控板随手指距离连续平滑变化。
-    private func handleScroll(delta: CGFloat, isOption: Bool, isPrecise: Bool) {
+    private func handleScroll(
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        modifiers: NSEvent.ModifierFlags,
+        isPrecise: Bool,
+        isMomentum: Bool
+    ) {
+        let isOption = modifiers.contains(.option)
+        // 超长/超宽图：普通滚轮或触控板滑动用来平移查看（保留触控板惯性），⌘ + 滚轮才缩放
+        if scrollMode == .vertical, !isOption, !modifiers.contains(.command) {
+            guard abs(deltaY) > 0.01 else { return }
+            scrollViewport(by: -(isPrecise ? deltaY : deltaY * 12))
+            return
+        }
+        if scrollMode == .horizontal, !isOption, !modifiers.contains(.command) {
+            // 横向超宽图同时响应触控板横滑（deltaX）与单轴鼠标滚轮（deltaY）
+            let primaryDelta = abs(deltaX) >= abs(deltaY) ? deltaX : deltaY
+            guard abs(primaryDelta) > 0.01 else { return }
+            scrollViewport(by: -(isPrecise ? primaryDelta : primaryDelta * 12))
+            return
+        }
+        // 缩放与调透明度时忽略触控板抬手后的惯性事件，避免一轻扫瞬间冲到 300% / 30% 刹不住车
+        guard !isMomentum else { return }
+        let delta = deltaY
         guard abs(delta) > 0.01 else { return }
         if isOption {
             let step = isPrecise ? delta * 0.004 : (delta > 0 ? 0.05 : -0.05)
@@ -245,7 +387,6 @@ final class PinnedScreenshotWindow: NSPanel {
         let exponent = isPrecise ? delta * 0.006 : (delta > 0 ? 0.058 : -0.058)
         var nextZoom = min(3.0, max(minimumZoom, zoomScale * exp(exponent)))
         // 缩放经过 100% 时吸附一下：滚轮来回调整后很容易回到 1:1 像素清晰显示
-        // （已在 100% 附近时不吸附，否则会卡在 100% 滚不动）
         let crossesOne = (zoomScale - 1.0) * (nextZoom - 1.0) < 0
         let approachesOne = abs(nextZoom - 1.0) < 0.02 && abs(zoomScale - 1.0) >= 0.02
         if crossesOne || approachesOne {
@@ -270,21 +411,97 @@ final class PinnedScreenshotWindow: NSPanel {
     }
 
     private func applyZoom(_ newZoom: CGFloat) {
+        let oldZoom = zoomScale
         zoomScale = newZoom
-        let scale = max(screen?.backingScaleFactor ?? backingScale, 1.0)
-        let targetSize = Self.pixelAlignedSize(
-            CGSize(width: baseLogicalSize.width * zoomScale, height: baseLogicalSize.height * zoomScale),
-            scale: scale
-        )
-        // 以窗口中心为锚点缩放，原点对齐物理像素
-        let center = CGPoint(x: frame.midX, y: frame.midY)
-        let newOrigin = CGPoint(
-            x: ((center.x - targetSize.width * 0.5) * scale).rounded() / scale,
-            y: ((center.y - targetSize.height * 0.5) * scale).rounded() / scale
-        )
+        let currentScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = currentScreen?.visibleFrame
+        let scale = max(currentScreen?.backingScaleFactor ?? backingScale, 1.0)
+        // 跨屏拖动后动态跟随当前屏可见尺寸，避免从大屏拖到小屏后缩放溢出屏高
+        if let visible {
+            switch scrollMode {
+            case .vertical:
+                maxViewportSpan = (visible.height * 0.82).rounded()
+            case .horizontal:
+                maxViewportSpan = (visible.width * 0.82).rounded()
+            case .none:
+                break
+            }
+        }
+        let contentWidth = baseLogicalSize.width * zoomScale
+        let contentHeight = baseLogicalSize.height * zoomScale
+        let rawSize: CGSize
+        switch scrollMode {
+        case .vertical:
+            rawSize = CGSize(width: contentWidth, height: min(contentHeight, maxViewportSpan))
+        case .horizontal:
+            rawSize = CGSize(width: min(contentWidth, maxViewportSpan), height: contentHeight)
+        case .none:
+            rawSize = CGSize(width: contentWidth, height: contentHeight)
+        }
+        let targetSize = Self.pixelAlignedSize(rawSize, scale: scale)
+        var newOrigin: CGPoint
+        switch scrollMode {
+        case .vertical:
+            // 超长竖图：顶边不动，水平以中心为锚；可见内容按比例跟随
+            viewportOffset *= newZoom / max(oldZoom, 0.0001)
+            newOrigin = CGPoint(
+                x: ((frame.midX - targetSize.width * 0.5) * scale).rounded() / scale,
+                y: ((frame.maxY - targetSize.height) * scale).rounded() / scale
+            )
+        case .horizontal:
+            // 超宽横图：左边不动，垂直以中心为锚；可见内容按比例跟随
+            viewportOffset *= newZoom / max(oldZoom, 0.0001)
+            newOrigin = CGPoint(
+                x: (frame.minX * scale).rounded() / scale,
+                y: ((frame.midY - targetSize.height * 0.5) * scale).rounded() / scale
+            )
+        case .none:
+            // 以窗口中心为锚点缩放，原点对齐物理像素
+            let center = CGPoint(x: frame.midX, y: frame.midY)
+            newOrigin = CGPoint(
+                x: ((center.x - targetSize.width * 0.5) * scale).rounded() / scale,
+                y: ((center.y - targetSize.height * 0.5) * scale).rounded() / scale
+            )
+        }
+        // 放大后保证窗口右上角与操作栏不冲出屏幕外无法关闭（至少 60pt 留在可见区内，且顶边不超屏顶）
+        if let visible {
+            let minKeep: CGFloat = min(80, min(targetSize.width, targetSize.height))
+            newOrigin.x = min(max(newOrigin.x, visible.minX + minKeep - targetSize.width), visible.maxX - minKeep)
+            newOrigin.y = min(max(newOrigin.y, visible.minY + minKeep - targetSize.height), visible.maxY - targetSize.height)
+        }
         pinView?.isAtNaturalSize = abs(zoomScale - 1.0) < 0.0005
         setFrame(CGRect(origin: newOrigin, size: targetSize), display: true)
+        if isScrollableLongImage { updateViewport(showIndicator: true) }
         pinView?.showHint("\(Int((zoomScale * 100).rounded()))%")
+    }
+
+    // MARK: - 超长图滚动
+
+    private func scrollViewport(by distance: CGFloat) {
+        let before = viewportOffset
+        viewportOffset += distance
+        updateViewport(showIndicator: true)
+        // 到头了还在滚：轻微的触觉反馈，告诉用户已经是顶 / 底（或左 / 右）
+        if abs(viewportOffset - before) < 0.01, abs(distance) > 0.5 {
+            pinView?.flashScrollEdge()
+        }
+    }
+
+    /// 夹紧滚动位置并把可见区域同步给内容视图
+    private func updateViewport(showIndicator: Bool) {
+        let isHorizontal = scrollMode == .horizontal
+        let contentSpan = (isHorizontal ? baseLogicalSize.width : baseLogicalSize.height) * zoomScale
+        let viewportSpan = isHorizontal ? frame.width : frame.height
+        let maxOffset = max(0, contentSpan - viewportSpan)
+        // 对齐到物理像素：100% 时保持最近邻采样的绝对锐利
+        let scale = max(screen?.backingScaleFactor ?? backingScale, 1.0)
+        viewportOffset = (min(max(0, viewportOffset), maxOffset) * scale).rounded() / scale
+        pinView?.setViewport(
+            offset: viewportOffset / max(contentSpan, 0.0001),
+            fraction: min(1, viewportSpan / max(contentSpan, 0.0001)),
+            isHorizontal: isHorizontal,
+            showIndicator: showIndicator
+        )
     }
 
     private func performPinAction(_ action: PinOverlayAction) {
@@ -295,8 +512,10 @@ final class PinnedScreenshotWindow: NSPanel {
             ExportService.copyToPasteboard(image: cgImage, pngData: pngData, backingScale: backingScale)
             pinView?.showHint("已复制到剪贴板")
         case .save:
-            if let url = onSave(cgImage, pngData) {
-                pinView?.showHint("已保存 \(url.lastPathComponent)")
+            onSave?(cgImage, pngData) { [weak self] url in
+                if let url {
+                    self?.pinView?.showHint("已保存 \(url.lastPathComponent)")
+                }
             }
         case .resetZoom:
             applyZoom(1.0)
@@ -305,9 +524,9 @@ final class PinnedScreenshotWindow: NSPanel {
             alphaValue = 1.0
             pinView?.showHint("透明度 100%")
         case .close:
-            onCloseCallback()
+            onCloseCallback?()
         case .closeAll:
-            onCloseAllCallback()
+            onCloseAllCallback?()
         }
     }
 
@@ -376,8 +595,8 @@ private enum PinOverlayAction {
 @MainActor
 private final class PinnedContentView: NSView {
 
-    /// 滚轮回调：(滚动量, 是否按住 ⌥, 是否为触控板精细滚动)
-    var onScrollZoom: ((CGFloat, Bool, Bool) -> Void)?
+    /// 滚轮回调：(水平滚动量, 垂直滚动量, 修饰键, 是否为触控板精细滚动, 是否为触控板惯性)
+    var onScrollZoom: ((CGFloat, CGFloat, NSEvent.ModifierFlags, Bool, Bool) -> Void)?
     var onDoubleClick: (() -> Void)?
     var onAction: ((PinOverlayAction) -> Void)?
     var onContextMenu: (() -> NSMenu)?
@@ -397,7 +616,25 @@ private final class PinnedContentView: NSView {
     private var isControlsCompact: Bool = false
     private var hintHosting: NSHostingView<PinHintPillView>?
     private var hintResetTask: DispatchWorkItem?
+    private var hintToken: Int = 0
     private var isHovered: Bool = false
+
+    /// 超长图可见区域（单位坐标，纵向从顶部算起，横向从左侧算起）
+    private var viewportOffset: CGFloat = 0
+    private var viewportFraction: CGFloat = 1
+    private var isViewportHorizontal = false
+    /// 超过 Core Animation 单张纹理安全尺寸（12000px）时，使用 4096×4096 静态二维切片容器平移，
+    /// 彻底消除每帧 `image.cropping` 上传 GPU 纹理卡顿与缩小超 16384px 黑屏
+    private var usesTiledSlices: Bool {
+        image.width > 12_000 || image.height > 12_000
+    }
+    private var tiledContainerLayer: CALayer?
+    private var tiledSliceLayers: [CALayer] = []
+    /// 超长图滚动指示条（细胶囊，静止后淡出）
+    private var indicatorLayer: CALayer?
+    private var indicatorFadeTask: DispatchWorkItem?
+
+    override var acceptsFirstResponder: Bool { true }
 
     init(frame: CGRect, image: CGImage, naturalSize: CGSize, imageScale: CGFloat, canReannotate: Bool) {
         self.image = image
@@ -414,7 +651,69 @@ private final class PinnedContentView: NSView {
         layer?.borderWidth = 0.5
         layer?.borderColor = NSColor.black.withAlphaComponent(0.28).cgColor
 
+        setupTiledSlicesIfNeeded()
         setupHoverControls()
+    }
+
+    /// 彻底释放定时器、切片纹理与回调
+    func teardown() {
+        hintResetTask?.cancel()
+        hintResetTask = nil
+        indicatorFadeTask?.cancel()
+        indicatorFadeTask = nil
+        onScrollZoom = nil
+        onDoubleClick = nil
+        onAction = nil
+        onContextMenu = nil
+        for slice in tiledSliceLayers {
+            slice.contents = nil
+            slice.removeFromSuperlayer()
+        }
+        tiledSliceLayers.removeAll()
+        tiledContainerLayer?.removeFromSuperlayer()
+        tiledContainerLayer = nil
+        indicatorLayer?.removeFromSuperlayer()
+        indicatorLayer = nil
+        layer?.contents = nil
+        controlsHosting?.removeFromSuperview()
+        controlsHosting = nil
+        hintHosting?.removeFromSuperview()
+        hintHosting = nil
+    }
+
+    private func setupTiledSlicesIfNeeded() {
+        guard usesTiledSlices, let root = layer else { return }
+        let container = CALayer()
+        container.anchorPoint = .zero
+        container.position = .zero
+        container.actions = ["position": NSNull(), "bounds": NSNull(), "transform": NSNull()]
+        container.zPosition = -1
+
+        let tileSize = 4096
+        let imgH = image.height
+        var row = 0
+        while row < imgH {
+            let h = min(tileSize, imgH - row)
+            var col = 0
+            while col < image.width {
+                let w = min(tileSize, image.width - col)
+                let cropRect = CGRect(x: col, y: row, width: w, height: h)
+                if let slice = image.cropping(to: cropRect) {
+                    let sliceLayer = CALayer()
+                    sliceLayer.contents = slice
+                    sliceLayer.contentsGravity = .resize
+                    sliceLayer.actions = ["bounds": NSNull(), "position": NSNull()]
+                    // 非翻转图层坐标系：原图顶行（row == 0）位于 container 最上方（y = imgH - row - h）
+                    sliceLayer.frame = CGRect(x: col, y: imgH - row - h, width: w, height: h)
+                    container.addSublayer(sliceLayer)
+                    tiledSliceLayers.append(sliceLayer)
+                }
+                col += w
+            }
+            row += h
+        }
+        root.insertSublayer(container, at: 0)
+        tiledContainerLayer = container
     }
 
     @available(*, unavailable)
@@ -454,6 +753,13 @@ private final class PinnedContentView: NSView {
 
     override func layout() {
         super.layout()
+        if usesTiledSlices {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            applyContentsRect()
+            CATransaction.commit()
+        }
+        layoutIndicator()
         layoutControls()
         layoutHint()
     }
@@ -492,8 +798,10 @@ private final class PinnedContentView: NSView {
         )
     }
 
-    func showHint(_ text: String) {
+    func showHint(_ text: String, duration: TimeInterval = 1.0) {
         hintResetTask?.cancel()
+        hintToken += 1
+        let token = hintToken
         if let existing = hintHosting {
             existing.rootView = PinHintPillView(text: text)
         } else {
@@ -506,18 +814,140 @@ private final class PinnedContentView: NSView {
         hintHosting?.alphaValue = 1
 
         let task = DispatchWorkItem { [weak self] in
-            guard let hint = self?.hintHosting else { return }
+            guard let self, self.hintToken == token, let hint = self.hintHosting else { return }
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.2
                 hint.animator().alphaValue = 0
-            } completionHandler: {
+            } completionHandler: { [weak self, weak hint] in
                 Task { @MainActor in
-                    hint.isHidden = true
+                    // 只有未被新的 showHint 打断时才隐藏，杜绝动画竞态把刚弹出的提示闪灭
+                    guard let self, self.hintToken == token else { return }
+                    hint?.isHidden = true
                 }
             }
         }
         hintResetTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: task)
+    }
+
+    // MARK: - 超长图可见区域
+
+    /// 设置可见区域：offset 为可见区起始边在整图中的比例，fraction 为可见尺寸占整图的比例
+    func setViewport(offset: CGFloat, fraction: CGFloat, isHorizontal: Bool, showIndicator: Bool) {
+        viewportOffset = offset
+        viewportFraction = fraction
+        isViewportHorizontal = isHorizontal
+        // 直接改图层，不走隐式动画：滚动要跟手
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyContentsRect()
+        layoutIndicator()
+        CATransaction.commit()
+        if showIndicator, fraction < 1 {
+            revealIndicator()
+        }
+    }
+
+    private func applyContentsRect() {
+        guard let layer else { return }
+        if usesTiledSlices, let container = tiledContainerLayer {
+            // 静态 4096×4096 切片容器：只更新 transform + position，120fps 零纹理上传、永不爆 16384px 上限
+            let imgW = CGFloat(image.width)
+            let imgH = CGFloat(image.height)
+            let scaleX: CGFloat
+            let scaleY: CGFloat
+            let posX: CGFloat
+            let posY: CGFloat
+            if isViewportHorizontal {
+                let totalW = bounds.width / max(viewportFraction, 0.0001)
+                scaleX = totalW / max(imgW, 1)
+                scaleY = bounds.height / max(imgH, 1)
+                posX = -viewportOffset * totalW
+                posY = 0
+            } else {
+                let totalH = bounds.height / max(viewportFraction, 0.0001)
+                scaleX = bounds.width / max(imgW, 1)
+                scaleY = totalH / max(imgH, 1)
+                posX = 0
+                // 非翻转坐标：顶部偏移 viewportOffset=0 时，图像顶端对齐 bounds.height，因此底边在 bounds.height - totalH
+                posY = bounds.height - totalH + viewportOffset * totalH
+            }
+            container.bounds = CGRect(x: 0, y: 0, width: imgW, height: imgH)
+            container.transform = CATransform3DMakeScale(scaleX, scaleY, 1)
+            container.position = CGPoint(x: posX, y: posY)
+            return
+        }
+        if isViewportHorizontal {
+            layer.contentsRect = CGRect(x: viewportOffset, y: 0, width: viewportFraction, height: 1)
+        } else {
+            // contentsRect 的单位坐标跟随图层几何：非翻转图层 y 轴向上，图像顶部在 y = 1
+            let y = layer.isGeometryFlipped ? viewportOffset : 1 - viewportOffset - viewportFraction
+            layer.contentsRect = CGRect(x: 0, y: y, width: 1, height: viewportFraction)
+        }
+    }
+
+    private func ensureIndicatorLayer() -> CALayer {
+        if let indicatorLayer { return indicatorLayer }
+        let indicator = CALayer()
+        indicator.backgroundColor = NSColor.black.withAlphaComponent(0.45).cgColor
+        indicator.borderColor = NSColor.white.withAlphaComponent(0.55).cgColor
+        indicator.borderWidth = 0.5
+        indicator.cornerRadius = 2.5
+        indicator.opacity = 0
+        indicator.zPosition = 10
+        layer?.addSublayer(indicator)
+        indicatorLayer = indicator
+        return indicator
+    }
+
+    private func layoutIndicator() {
+        guard viewportFraction < 1 else {
+            indicatorLayer?.opacity = 0
+            return
+        }
+        let indicator = ensureIndicatorLayer()
+        let inset: CGFloat = 3
+        let progress = viewportOffset / max(0.0001, 1 - viewportFraction)
+        if isViewportHorizontal {
+            let track = bounds.width - inset * 2
+            let width = max(28, track * viewportFraction)
+            let left = inset + (track - width) * min(1, max(0, progress))
+            indicator.frame = CGRect(x: left, y: inset, width: width, height: 5)
+        } else {
+            let track = bounds.height - inset * 2
+            let height = max(28, track * viewportFraction)
+            // 非翻转坐标：顶部在 maxY
+            let top = bounds.maxY - inset - (track - height) * min(1, max(0, progress))
+            indicator.frame = CGRect(x: bounds.width - inset - 5, y: top - height, width: 5, height: height)
+        }
+    }
+
+    private func revealIndicator() {
+        let indicator = ensureIndicatorLayer()
+        indicatorFadeTask?.cancel()
+        indicator.removeAnimation(forKey: "fade")
+        indicator.opacity = 1
+        let task = DispatchWorkItem { [weak indicator] in
+            guard let indicator else { return }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1
+            fade.toValue = 0
+            fade.duration = 0.35
+            indicator.opacity = 0
+            indicator.add(fade, forKey: "fade")
+        }
+        indicatorFadeTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: task)
+    }
+
+    /// 滚到顶 / 底后继续滚：触觉反馈一次
+    private var lastEdgeFeedback: TimeInterval = 0
+    func flashScrollEdge() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastEdgeFeedback > 0.6 else { return }
+        lastEdgeFeedback = now
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        revealIndicator()
     }
 
     // 图像直接作为图层内容交给 GPU 合成与缩放：
@@ -527,16 +957,23 @@ private final class PinnedContentView: NSView {
 
     override func updateLayer() {
         guard let layer else { return }
-        if layer.contents == nil {
+        if !usesTiledSlices, layer.contents == nil {
             layer.contents = image
         }
         layer.contentsGravity = .resize
+        applyContentsRect()
         // 100% 且图像倍率与屏幕一致：物理像素与截图像素一一对应，用最近邻保证绝对锐利；
         // 其它缩放比例用三线性（缩小）/ 线性（放大）平滑采样
         let screenScale = window?.backingScaleFactor ?? imageScale
         let isPixelExact = isAtNaturalSize && abs(screenScale - imageScale) < 0.01
-        layer.magnificationFilter = isPixelExact ? .nearest : .linear
-        layer.minificationFilter = isPixelExact ? .nearest : .trilinear
+        let magFilter: CALayerContentsFilter = isPixelExact ? .nearest : .linear
+        let minFilter: CALayerContentsFilter = isPixelExact ? .nearest : .trilinear
+        layer.magnificationFilter = magFilter
+        layer.minificationFilter = minFilter
+        for slice in tiledSliceLayers {
+            slice.magnificationFilter = magFilter
+            slice.minificationFilter = minFilter
+        }
     }
 
     override func viewDidChangeBackingProperties() {
@@ -565,16 +1002,19 @@ private final class PinnedContentView: NSView {
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
             hosting.animator().alphaValue = 0
-        } completionHandler: {
+        } completionHandler: { [weak self, weak hosting] in
             Task { @MainActor in
-                if !self.isHovered {
-                    hosting.isHidden = true
+                if self?.isHovered == false {
+                    hosting?.isHidden = true
                 }
             }
         }
     }
 
     override func mouseDown(with event: NSEvent) {
+        // nonactivatingPanel 点击时主动成为 keyWindow（不抢占前台 App），让 Esc / ⌘C / ⌘S / 方向键立即生效
+        window?.makeKey()
+        window?.makeFirstResponder(self)
         if event.clickCount == 2 {
             onDoubleClick?()
             return
@@ -583,9 +1023,9 @@ private final class PinnedContentView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        let delta = event.scrollingDeltaY
-        let isOption = event.modifierFlags.contains(.option)
-        onScrollZoom?(delta, isOption, event.hasPreciseScrollingDeltas)
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let isMomentum = !event.momentumPhase.isEmpty
+        onScrollZoom?(event.scrollingDeltaX, event.scrollingDeltaY, modifiers, event.hasPreciseScrollingDeltas, isMomentum)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {

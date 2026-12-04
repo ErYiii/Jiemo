@@ -29,6 +29,10 @@ final class PromisedPasteboardWriter {
 
     /// 立即在剪贴板登记一张 PNG（不阻塞，不需要数据）
     func promise() {
+        // 先清理已被其它复制覆盖的过期承诺，防止历史大图残留内存
+        let currentCount = pasteboard.changeCount
+        Self.outstanding = Self.outstanding.filter { $0.value.promisedChangeCount == currentCount }
+
         pasteboard.clearContents()
         let item = NSPasteboardItem()
         item.setDataProvider(provider, forTypes: [.png])
@@ -45,17 +49,29 @@ final class PromisedPasteboardWriter {
     /// 调用前应已在后台线程调用过 `provider.fulfill(_:)`；这里再调用一次只是兜底，重复调用无副作用。
     func finalize(with data: Data?) {
         provider.fulfill(data)
-        // 剪贴板已被别人改写：承诺作废，什么也不用做
+        // 剪贴板已被别人改写：承诺作废，立即释放内存
         guard pasteboard.changeCount == promisedChangeCount else {
             release()
             return
         }
         if let data {
-            // 还没人来取：换成实际数据，截墨退出后剪贴板内容依然有效
             if !provider.hasDelivered {
+                // 还没人来取：直接换成实际数据，截墨退出后剪贴板内容依然有效，且立刻释放持有
                 pasteboard.clearContents()
                 pasteboard.setData(data, forType: .png)
                 release()
+            } else {
+                // 已被剪贴板工具（Raycast/Paste/Maccy）提前读取过一次：
+                // 避免立刻 clearContents 导致剪贴板工具重复入库，延迟 30 秒后落地实数据并释放数十 MB 内存
+                let expectedCount = promisedChangeCount
+                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                    guard let self else { return }
+                    if self.pasteboard.changeCount == expectedCount {
+                        self.pasteboard.clearContents()
+                        self.pasteboard.setData(data, forType: .png)
+                    }
+                    self.release()
+                }
             }
         } else {
             pasteboard.clearContents()
@@ -64,6 +80,7 @@ final class PromisedPasteboardWriter {
     }
 
     private func release() {
+        provider.clearStoredData()
         Self.outstanding[ObjectIdentifier(self)] = nil
     }
 
@@ -134,6 +151,13 @@ final class PromisedPNGProvider: NSObject, NSPasteboardItemDataProvider, @unchec
         if let payload {
             item.setData(payload, forType: type)
         }
+    }
+
+    /// 释放缓存的大块 PNG 字节
+    func clearStoredData() {
+        condition.lock()
+        data = nil
+        condition.unlock()
     }
 
     func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {

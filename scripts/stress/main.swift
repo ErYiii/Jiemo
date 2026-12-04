@@ -20,7 +20,42 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let mode = CommandLine.arguments.dropFirst().first ?? "loop"
 
+if mode == "scrollpagehorizontal" {
+    Task { @MainActor in runScrollPageHorizontal() }
+    app.run()
+}
+if mode == "scrollpage" {
+    // 长截图端到端验证的子进程：只显示长页面并自动滚动
+    Task { @MainActor in runScrollPage() }
+    app.run()
+}
+
 Task { @MainActor in
+    if mode == "scroll" {
+        if CommandLine.arguments.contains("auto") {
+            guard let passed = await runScrollAutoE2E() else { exit(0) }
+            exit(passed ? 0 : 1)
+        }
+        exit(await runScrollE2E() ? 0 : 1)
+    }
+    if mode == "scrollui" {
+        exit(await runScrollUIDemo() ? 0 : 1)
+    }
+    if mode == "longedit" {
+        exit(await runLongEditDemo() ? 0 : 1)
+    }
+    if mode == "scrollbench" {
+        exit(runScrollBench() ? 0 : 1)
+    }
+    if mode == "pinlong" {
+        exit(await runPinLongDemo() ? 0 : 1)
+    }
+    if mode == "scrollbadge" {
+        exit(await runScrollBadgeDemo() ? 0 : 1)
+    }
+    if mode == "scrollflow" {
+        exit(await runScrollFlow() ? 0 : 1)
+    }
     let prefs = PreferencesStore(defaults: UserDefaults(suiteName: "jiemo.stress")!)
     let controller = OverlayController()
     print("baseline \(String(format: "%.1f", footprintMB())) MB, screens \(NSScreen.screens.count)")

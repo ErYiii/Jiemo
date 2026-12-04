@@ -171,26 +171,24 @@ final class MosaicFilterCache: @unchecked Sendable {
 
     private static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    /// 高质量降采样（CoreGraphics 缩小时按面积加权平均，等价于块内取平均色）
+    /// 高质量降采样（CoreGraphics 缩小时按面积加权平均，等价于块内取平均色；HDR/XDR 色空间自动安全降级，绝不失效露原图）
     private static func downsample(_ image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace) -> CGImage? {
-        guard let ctx = CGContext(
-            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-            space: colorSpace, bitmapInfo: bitmapInfo
+        guard let ctx = ExportService.makeBitmapContext(
+            width: width, height: height, preferredColorSpace: colorSpace, bitmapInfo: bitmapInfo
         ) else { return nil }
         ctx.interpolationQuality = .medium
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         return ctx.makeImage()
     }
 
-    /// 降采样 + 两遍帐篷卷积（近似高斯）
+    /// 降采样 + 两遍帐篷卷积（近似高斯；HDR/XDR 色空间自动安全降级）
     private static func blurred(_ image: CGImage, radius: CGFloat, colorSpace: CGColorSpace) -> CGImage? {
         // 降采样倍数：保证小图上的卷积半径约 4px，大面积模糊也只需处理很少的像素
         let factor = max(1, (radius / 4).rounded(.down))
         let w = max(1, Int((CGFloat(image.width) / factor).rounded(.up)))
         let h = max(1, Int((CGFloat(image.height) / factor).rounded(.up)))
-        guard let ctx = CGContext(
-            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-            space: colorSpace, bitmapInfo: bitmapInfo
+        guard let ctx = ExportService.makeBitmapContext(
+            width: w, height: h, preferredColorSpace: colorSpace, bitmapInfo: bitmapInfo
         ), let data = ctx.data else { return nil }
         ctx.interpolationQuality = .medium
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))

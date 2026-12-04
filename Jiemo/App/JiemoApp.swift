@@ -8,8 +8,14 @@ struct JiemoApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
+        // 设置窗口由 AppDelegate.showSettingsWindow() 统一管理，不再重复声明 SwiftUI Settings Scene，
+        // 避免在设置窗口内按 ⌘, 时弹出第二个冲突窗口
         Settings {
-            SettingsView(preferences: PreferencesStore.shared)
+            EmptyView()
+                .frame(width: 0, height: 0)
+                .onAppear {
+                    appDelegate.showSettingsWindow()
+                }
         }
     }
 }

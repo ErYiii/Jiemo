@@ -27,6 +27,10 @@ final class EditorState {
     var confirmButtonTitle: String = "复制"
     /// 是否刚将美化方案存为默认（用于按钮短暂勾选反馈）
     var didSaveBeautifyDefault: Bool = false
+    /// 是否提供长截图入口（重新标注旧截图时屏幕内容已变，不提供）
+    var canLongCapture: Bool = false
+    /// 是否提供外观美化开关（长图编辑窗口里没有屏幕背景可供预览，不提供）
+    var canBeautify: Bool = true
 
     /// 独立记忆普通标注色与高亮笔色：切到高亮笔默认荧光黄，切回箭头/矩形等自动恢复主标色
     private var regularAnnotationColor: AnnotationColor
@@ -61,6 +65,7 @@ final class EditorState {
     var onSave: (() -> Void)?
     var onCancel: (() -> Void)?
     var onConfirm: (() -> Void)?
+    var onLongCapture: (() -> Void)?
 
     init(
         initialStyle: AnnotationStyle = AnnotationStyle(),
@@ -98,6 +103,7 @@ final class EditorState {
 
     /// 切换 macOS 外观美化面板（首次打开自动开启美化，体验直觉流畅）
     func toggleBeautifyPanel() {
+        guard canBeautify else { return }
         if isBeautifyPanelOpen {
             isBeautifyPanelOpen = false
         } else {
@@ -110,10 +116,17 @@ final class EditorState {
         onPanelVisibilityChanged?()
     }
 
-    /// 由画布单向同步工具切换（避免循环触发回调）
+    /// 由画布单向同步工具切换（避免循环触发回调；离开高亮笔时自动恢复常规主色）
     func syncActiveTool(_ tool: AnnotationKind?) {
+        let previousTool = activeTool
         if tool != nil {
             isBeautifyPanelOpen = false
+        }
+        if previousTool == .highlight && tool != .highlight {
+            style.color = regularAnnotationColor
+        } else if tool == .highlight && previousTool != .highlight {
+            regularAnnotationColor = style.color
+            style.color = highlightAnnotationColor
         }
         if activeTool != tool {
             activeTool = tool
@@ -223,5 +236,6 @@ final class EditorState {
         onSave = nil
         onCancel = nil
         onConfirm = nil
+        onLongCapture = nil
     }
 }

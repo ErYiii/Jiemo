@@ -91,7 +91,10 @@ enum ElementSnapper {
         in snapshotFrame: CGRect,
         backingScale: CGFloat = 2.0
     ) -> ElementCandidate? {
-        guard isAuthorized else { return nil }
+        guard isAuthorized else {
+            AppLogger.capture.info("元素命中跳过：无辅助功能权限")
+            return nil
+        }
         guard snapshotFrame.contains(globalAppKitPoint) else { return nil }
 
         let axPoint = Self.toAXPoint(globalAppKitPoint, primaryHeight: primaryScreenHeight)
@@ -99,7 +102,10 @@ enum ElementSnapper {
         // 关键：截墨自己的覆盖层铺满整屏，系统级命中只会打到它自己，
         // 于是 pid == getpid() 被判定为无效，元素捕获永远不生效。
         // 正确做法是先从窗口栈确定光标下的目标 App，再到该 App 内部命中。
-        guard let target = targetApplication(atAXPoint: axPoint) else { return nil }
+        guard let target = targetApplication(atAXPoint: axPoint) else {
+            AppLogger.capture.info("元素命中跳过：光标下没有可用的目标窗口")
+            return nil
+        }
 
         let appElement = AXUIElementCreateApplication(target.pid)
         AXUIElementSetMessagingTimeout(appElement, messagingTimeout)
@@ -122,14 +128,22 @@ enum ElementSnapper {
 
         // 目标元素自身的边界；不可用时向上取一层容器（AXGroup 常见无 bounds）
         if let resolved = resolveCandidate(deepest, screenFrame: snapshotFrame, pid: target.pid) {
+            AppLogger.capture.info(
+                "元素命中：role=\(resolved.role ?? "-") frame=\(Int(resolved.frame.width))x\(Int(resolved.frame.height))"
+            )
             return resolved
         }
         if let parent = parentElement(of: deepest),
            let resolved = resolveCandidate(parent, screenFrame: snapshotFrame, pid: target.pid) {
+            AppLogger.capture.info(
+                "元素命中（退一级）：role=\(resolved.role ?? "-") frame=\(Int(resolved.frame.width))x\(Int(resolved.frame.height))"
+            )
             return resolved
         }
         // 兜底：退到该窗口自身边界，用户至少能截到一个可用的区域
-        return windowFallbackCandidate(target, screenFrame: snapshotFrame)
+        let fallback = windowFallbackCandidate(target, screenFrame: snapshotFrame)
+        AppLogger.capture.info("元素命中：退到窗口边界兜底")
+        return fallback
     }
 
     /// 光标下最上层的「非截墨」窗口所属进程

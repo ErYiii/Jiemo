@@ -85,8 +85,8 @@ final class PinWindowManager {
 final class PinnedScreenshotWindow: NSPanel {
 
     let pinID: UUID
-    private let cgImage: CGImage
-    private let pngData: Data
+    private var cgImage: CGImage
+    private var pngData: Data
     private let backingScale: CGFloat
     private let baseLogicalSize: CGSize
     private let initialFitRatio: CGFloat
@@ -115,6 +115,8 @@ final class PinnedScreenshotWindow: NSPanel {
     private var onClosedCallback: (() -> Void)?
 
     private var pinView: PinnedContentView?
+    /// 正在进行的原地标注编辑器（同一时刻只允许一个）
+    private var activeEditor: PinAnnotationEditor?
 
     init(
         id: UUID,
@@ -229,14 +231,22 @@ final class PinnedScreenshotWindow: NSPanel {
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
 
+        installContentView(image: image, size: initialSize, naturalSize: rawSize)
+        if mode != .none {
+            updateViewport(showIndicator: false)
+        }
+    }
+
+    /// 构建并装配内容视图（初始化与原地标注后替换内容共用）
+    private func installContentView(image: CGImage, size: CGSize, naturalSize: CGSize) {
         let view = PinnedContentView(
-            frame: CGRect(origin: .zero, size: initialSize),
+            frame: CGRect(origin: .zero, size: size),
             image: image,
-            naturalSize: rawSize,
-            imageScale: self.backingScale,
+            naturalSize: naturalSize,
+            imageScale: backingScale,
             canReannotate: onReannotate != nil
         )
-        view.isAtNaturalSize = abs(fitRatio - 1.0) < 0.0005
+        view.isAtNaturalSize = abs(zoomScale - 1.0) < 0.0005
         view.onScrollZoom = { [weak self] deltaX, deltaY, modifiers, isPrecise, isMomentum in
             self?.handleScroll(
                 deltaX: deltaX,
@@ -256,9 +266,22 @@ final class PinnedScreenshotWindow: NSPanel {
             self?.buildContextMenu() ?? NSMenu()
         }
 
+        pinView?.teardown()
         contentView = view
         pinView = view
-        if mode != .none {
+    }
+
+    /// 原地标注完成后替换贴图内容：位置与尺寸不变，只换像素（FR-016）
+    func replaceContent(image: CGImage, pngData: Data) {
+        self.cgImage = image
+        self.pngData = pngData
+        let size = frame.size
+        let naturalSize = CGSize(
+            width: CGFloat(image.width) / backingScale,
+            height: CGFloat(image.height) / backingScale
+        )
+        installContentView(image: image, size: size, naturalSize: naturalSize)
+        if scrollMode != .none {
             updateViewport(showIndicator: false)
         }
     }
@@ -510,10 +533,42 @@ final class PinnedScreenshotWindow: NSPanel {
         )
     }
 
+    /// 在贴图当前位置展开标注，画完原地更新内容（不再重开全屏覆盖层）
+    private func beginInPlaceAnnotation() {
+        // 长图/超宽图仍走窗口式标注编辑器：它们的可见区域只是原图一段，不适合原地标注
+        if isScrollableLongImage {
+            onReannotate?()
+            return
+        }
+        guard activeEditor == nil else { return }
+        let editor = PinAnnotationEditor(
+            image: cgImage,
+            backingScale: backingScale,
+            targetFrame: frame,
+            preferences: PreferencesStore.shared
+        )
+        editor.onCommit = { [weak self] image, data in
+            guard let self else { return }
+            self.activeEditor = nil
+            self.alphaValue = 1.0
+            self.replaceContent(image: image, pngData: data)
+            self.pinView?.showHint("标注已更新")
+        }
+        editor.onCancel = { [weak self] in
+            guard let self else { return }
+            self.activeEditor = nil
+            self.alphaValue = 1.0
+        }
+        activeEditor = editor
+        // 标注期间隐藏贴图与悬浮条，避免与编辑器窗口重叠
+        alphaValue = 0.001
+        editor.begin()
+    }
+
     private func performPinAction(_ action: PinOverlayAction) {
         switch action {
         case .annotate:
-            onReannotate?()
+            beginInPlaceAnnotation()
         case .copy:
             ExportService.copyToPasteboard(image: cgImage, pngData: pngData, backingScale: backingScale)
             pinView?.showHint("已复制到剪贴板")
@@ -544,7 +599,7 @@ final class PinnedScreenshotWindow: NSPanel {
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
         if onReannotate != nil {
-            let item = NSMenuItem(title: "继续标注...", action: #selector(menuAnnotate), keyEquivalent: "")
+            let item = NSMenuItem(title: "标注…", action: #selector(menuAnnotate), keyEquivalent: "")
             item.target = self
             menu.addItem(item)
             menu.addItem(.separator())
@@ -1062,7 +1117,7 @@ private struct PinHoverBarView: View {
     var body: some View {
         HStack(spacing: 3) {
             if !isCompact, canReannotate {
-                PinMiniButton(symbol: "pencil.tip", tooltip: "继续标注") {
+                PinMiniButton(symbol: "pencil.tip", tooltip: "标注") {
                     onAction(.annotate)
                 }
             }

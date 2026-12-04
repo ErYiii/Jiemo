@@ -78,6 +78,30 @@ private struct GeneralSettingsTab: View {
                 Toggle("默认显示像素放大镜（平时按 L 可随时开关）", isOn: $preferences.showMagnifier)
 
                 Toggle("元素级捕获：悬停高亮按钮等控件，单击精确截取", isOn: $preferences.enableElementSnap)
+                    .onChange(of: preferences.enableElementSnap) { _, enabled in
+                        // 打开开关时立刻申请辅助功能权限，避免用户以为功能失效
+                        if enabled { _ = ElementSnapper.requestAuthorizationIfNeeded() }
+                    }
+
+                if preferences.enableElementSnap {
+                    HStack(spacing: 6) {
+                        Image(systemName: ElementSnapper.isAuthorized
+                              ? "checkmark.circle.fill"
+                              : "exclamationmark.triangle.fill")
+                            .foregroundStyle(ElementSnapper.isAuthorized ? .green : .orange)
+                        Text(ElementSnapper.isAuthorized ? "辅助功能已授权" : "尚未授权，元素捕获不会生效")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if !ElementSnapper.isAuthorized {
+                            Button("去授权") {
+                                _ = ElementSnapper.requestAuthorizationIfNeeded()
+                                PermissionService.openAccessibilitySettings()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+                    }
+                }
 
                 Text("元素级捕获需要「辅助功能」权限；不可用时自动回退到窗口吸附。按住 ⌘ 可临时关闭。")
                     .font(.caption)

@@ -26,6 +26,9 @@ enum ElementSnapper {
     /// 元素候选的最小边长：小于 1pt 的矩形没有框选意义
     static let minimumSide: CGFloat = 1.0
 
+    /// 向下钻取的最大深度：足够穿透 Web 内容的多层容器，同时限制单次查询开销
+    static let maxDepth = 8
+
     /// 当前进程是否有辅助功能权限
     static var isAuthorized: Bool {
         AXIsProcessTrusted()
@@ -40,25 +43,43 @@ enum ElementSnapper {
         return AXIsProcessTrustedWithOptions(options)
     }
 
-    /// AppKit 左下原点全局坐标 → AX 左上角原点坐标（纯函数，可单测）
-    static func toAXPoint(_ appKitPoint: CGPoint, in screenFrame: CGRect) -> CGPoint {
-        CGPoint(
-            x: appKitPoint.x - screenFrame.minX,
-            y: screenFrame.height - (appKitPoint.y - screenFrame.minY)
-        )
+    /// 主屏高度：AX / CG 全局坐标以主屏左上角为原点，换算必须用它而不是当前屏高度
+    static var primaryScreenHeight: CGFloat {
+        NSScreen.screens.first?.frame.height ?? 0
     }
 
-    /// AX 左上角原点矩形 → AppKit 左下原点、相对屏幕快照的矩形（纯函数，可单测）
-    static func toAppKitFrame(_ axRect: CGRect, in screenFrame: CGRect) -> CGRect {
-        CGRect(
+    /// AppKit 左下原点全局坐标 → AX 左上角原点全局坐标（纯函数，可单测）
+    ///
+    /// AX 是**全局**坐标：原点在主屏左上角，y 向下增大。因此翻转用的是主屏高度，
+    /// 不能用当前所在屏的高度——副屏上会整体偏移。
+    static func toAXPoint(_ appKitPoint: CGPoint, primaryHeight: CGFloat) -> CGPoint {
+        CGPoint(x: appKitPoint.x, y: primaryHeight - appKitPoint.y)
+    }
+
+    /// AX 全局左上原点矩形 → 相对某屏的**顶左原点**局部矩形（纯函数，可单测）
+    ///
+    /// 覆盖层内部（选区、高亮、遮罩）统一使用顶左坐标，这里直接产出同一套坐标，
+    /// 避免再翻转一次导致高亮框上下颠倒。
+    static func toLocalTopLeftFrame(
+        _ axRect: CGRect,
+        in screenFrame: CGRect,
+        primaryHeight: CGFloat
+    ) -> CGRect {
+        // 该屏顶边在 AX 全局坐标中的 y
+        let screenTopInAX = primaryHeight - screenFrame.maxY
+        return CGRect(
             x: axRect.origin.x - screenFrame.minX,
-            y: screenFrame.height - axRect.origin.y - axRect.height,
+            y: axRect.origin.y - screenTopInAX,
             width: axRect.width,
             height: axRect.height
         ).integral
     }
 
     /// 查找屏幕坐标下的界面元素候选
+    ///
+    /// 命中策略与 Snipaste 一致：先用 `AXUIElementCopyElementAtPosition` 拿到 z-order 最上层元素，
+    /// 再**向下钻**——在它的子树里找「仍然包含该点、且面积更小」的最深子元素。
+    /// 若命中元素本身没有可用边界（如无 bounds 的 AXGroup），才向上退一级取容器。
     ///
     /// - Parameters:
     ///   - globalAppKitPoint: AppKit 左下原点全局坐标
@@ -73,7 +94,7 @@ enum ElementSnapper {
         guard isAuthorized else { return nil }
         guard snapshotFrame.contains(globalAppKitPoint) else { return nil }
 
-        let axPoint = Self.toAXPoint(globalAppKitPoint, in: snapshotFrame)
+        let axPoint = Self.toAXPoint(globalAppKitPoint, primaryHeight: primaryScreenHeight)
 
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, messagingTimeout)
@@ -92,36 +113,112 @@ enum ElementSnapper {
             return nil
         }
 
-        // 回溯：AXGroup 往往没有可见边界或边界等于整个窗口，向上找第一个有合理 frame 的祖先
-        var current: AXUIElement? = element
-        for _ in 0..<6 {
-            guard let candidate = current else { break }
-            if let frame = frame(of: candidate, screenFrame: snapshotFrame),
-               frame.width >= minimumSide, frame.height >= minimumSide,
-               frame.width < snapshotFrame.width, frame.height < snapshotFrame.height {
-                return ElementCandidate(
-                    frame: frame,
-                    role: role(of: candidate),
-                    pid: pid
-                )
-            }
-            var parentValue: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(
-                candidate,
-                kAXParentAttribute as CFString,
-                &parentValue
-            ) == .success,
-            let parentValue,
-            CFGetTypeID(parentValue) == AXUIElementGetTypeID()
-            else { break }
-            current = (parentValue as! AXUIElement)
-        }
+        // 从命中元素出发向下钻，取包含该点的最小元素
+        let target = deepestElement(
+            from: element,
+            containing: axPoint,
+            depth: 0
+        )
 
-        // 命中元素本身若是窗口级（frame 等于整屏），退回窗口吸附即可，这里不返回候选
+        // 目标元素自身的边界；不可用时向上取一层容器（AXGroup 常见无 bounds）
+        if let resolved = resolveCandidate(target, screenFrame: snapshotFrame, pid: pid) {
+            return resolved
+        }
+        if let parent = parentElement(of: target),
+           let resolved = resolveCandidate(parent, screenFrame: snapshotFrame, pid: pid) {
+            return resolved
+        }
         return nil
     }
 
-    /// 读取元素矩形并转换为 AppKit 左下原点坐标
+    /// 在候选矩形中选出「包含该点且面积最小」的一个（纯函数，可单测）
+    ///
+    /// 这是元素钻取的核心判据：面积越小说明越贴近用户想截的那个控件。
+    /// 返回 nil 表示没有子元素包含该点，调用方应保留当前层。
+    static func smallestContainingIndex(
+        in rects: [CGRect],
+        point: CGPoint
+    ) -> Int? {
+        var bestIndex: Int?
+        var bestArea = CGFloat.greatestFiniteMagnitude
+        for (index, rect) in rects.enumerated() {
+            guard rect.width >= minimumSide, rect.height >= minimumSide else { continue }
+            guard rect.contains(point) else { continue }
+            let area = rect.width * rect.height
+            if area < bestArea {
+                bestArea = area
+                bestIndex = index
+            }
+        }
+        return bestIndex
+    }
+
+    /// 在子树中找「包含该点且面积最小」的元素
+    ///
+    /// - 只在子元素的边界确实包含该点时下钻，避免落到相邻控件上
+    /// - 深度上限 8 层，防止异常深树拖慢鼠标移动
+    /// - 子元素面积不小于父元素时不再下钻，避免零尺寸/异常边界导致死循环
+    private static func deepestElement(
+        from element: AXUIElement,
+        containing axPoint: CGPoint,
+        depth: Int
+    ) -> AXUIElement {
+        guard depth < maxDepth else { return element }
+        guard let children = children(of: element), !children.isEmpty else { return element }
+
+        let rects = children.map { axFrame(of: $0) ?? .null }
+        guard let bestIndex = smallestContainingIndex(in: rects, point: axPoint) else {
+            return element
+        }
+        return deepestElement(from: children[bestIndex], containing: axPoint, depth: depth + 1)
+    }
+
+    /// 把 AX 元素解析成截图坐标系下的候选；窗口级/整屏边界视为不可用
+    private static func resolveCandidate(
+        _ element: AXUIElement,
+        screenFrame: CGRect,
+        pid: pid_t
+    ) -> ElementCandidate? {
+        guard let frame = frame(of: element, screenFrame: screenFrame) else { return nil }
+        guard frame.width >= minimumSide, frame.height >= minimumSide else { return nil }
+        // 与整屏同尺寸说明拿到的其实是窗口，交给窗口吸附处理
+        guard frame.width < screenFrame.width || frame.height < screenFrame.height else { return nil }
+        return ElementCandidate(frame: frame, role: role(of: element), pid: pid)
+    }
+
+    /// 读取子元素列表（部分 App 会抛错，按空处理）
+    private static func children(of element: AXUIElement) -> [AXUIElement]? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            element,
+            kAXChildrenAttribute as CFString,
+            &value
+        ) == .success else { return nil }
+        return value as? [AXUIElement]
+    }
+
+    private static func parentElement(of element: AXUIElement) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            element,
+            kAXParentAttribute as CFString,
+            &value
+        ) == .success,
+        let value,
+        CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    /// 读取元素在「左上角原点」坐标系下的原始矩形（给下钻用，不做翻转）
+    private static func axFrame(of element: AXUIElement) -> CGRect? {
+        guard let position = axPoint(element, attribute: kAXPositionAttribute as CFString),
+              let size = axSize(element, attribute: kAXSizeAttribute as CFString) else {
+            return nil
+        }
+        return CGRect(origin: position, size: size)
+    }
+
+    /// 读取元素矩形并转换为「该屏顶左原点」的局部坐标
     ///
     /// macOS 的无障碍 API 没有 `kAXFrameAttribute`，位置与尺寸分两个属性：
     /// `kAXPositionAttribute`（CGPoint）与 `kAXSizeAttribute`（CGSize），需要分别取出再拼成矩形。
@@ -132,8 +229,11 @@ enum ElementSnapper {
             return nil
         }
         let axRect = CGRect(origin: position, size: size)
-        // AX 返回左上角原点坐标：转成相对于 snapshotFrame 的 AppKit 坐标
-        return toAppKitFrame(axRect, in: screenFrame)
+        return toLocalTopLeftFrame(
+            axRect,
+            in: screenFrame,
+            primaryHeight: primaryScreenHeight
+        )
     }
 
     private static func axPoint(_ element: AXUIElement, attribute: CFString) -> CGPoint? {

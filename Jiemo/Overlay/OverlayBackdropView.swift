@@ -105,9 +105,10 @@ final class OverlayBackdropView: NSView {
         configureGuide(guideH, horizontal: true, length: bounds.width, scale: scale)
         configureGuide(guideV, horizontal: false, length: bounds.height, scale: scale)
 
-        elementHighlightLayer.borderColor = NSColor.systemTeal.withAlphaComponent(0.95).cgColor
-        elementHighlightLayer.borderWidth = 1.5
-        elementHighlightLayer.backgroundColor = NSColor.systemTeal.withAlphaComponent(0.08).cgColor
+        // 元素级捕获预选：对标 Snipaste 的清晰蓝框 + 极轻填充，浅色/深色背景下都能一眼看到
+        elementHighlightLayer.borderColor = NSColor.systemBlue.withAlphaComponent(0.95).cgColor
+        elementHighlightLayer.borderWidth = 2.0
+        elementHighlightLayer.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.10).cgColor
         elementHighlightLayer.cornerRadius = 3
         elementHighlightLayer.frame = .zero
         elementHighlightLayer.isHidden = true

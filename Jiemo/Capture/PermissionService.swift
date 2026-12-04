@@ -82,6 +82,20 @@ enum PermissionService {
         }
     }
 
+    /// 直接打开「系统设置 → 隐私与安全性 → 辅助功能」页面
+    static func openAccessibilitySettings() {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+        ]
+        for urlString in candidates {
+            if let url = URL(string: urlString), NSWorkspace.shared.open(url) {
+                AppLogger.capture.info("已打开系统设置辅助功能权限页")
+                return
+            }
+        }
+    }
+
     /// 授权后重启当前应用，使 macOS TCC 权限立即生效
     static func relaunchApplication() {
         AppRelauncher.relaunch()

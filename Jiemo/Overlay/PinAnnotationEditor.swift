@@ -98,7 +98,7 @@ final class PinAnnotationEditor: NSObject, NSWindowDelegate {
         canvas.externalToolbarContainer = toolbarOverlay
 
         // 无标题栏、无边框，位置与尺寸严格对齐贴图，视觉上就是贴图自己在展开工具条
-        window = NSWindow(
+        window = KeyableBorderlessWindow(
             contentRect: editorFrame,
             styleMask: [.borderless],
             backing: .buffered,
@@ -221,6 +221,15 @@ final class PinAnnotationEditor: NSObject, NSWindowDelegate {
 /// 顶左坐标容器（与贴图内容坐标系一致）
 private final class FlippedContainerView: NSView {
     override var isFlipped: Bool { true }
+}
+
+/// 可成为 key window 的无边框窗口
+///
+/// `.borderless` 的 NSWindow 默认 `canBecomeKey == false`，键盘事件根本不会送进来：
+/// Esc 取消、⌘Z 撤销、工具快捷键全部失效，用户只能强杀进程。标注编辑器必须收键盘。
+private final class KeyableBorderlessWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
 }
 
 /// 空白区鼠标穿透的浮层：只让底部工具条接收点击

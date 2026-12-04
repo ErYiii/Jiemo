@@ -73,6 +73,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showReadyHintOnce()
         }
 
+        // 元素级捕获已开启但缺辅助功能权限时，启动即发起一次系统登记，
+        // 让「辅助功能」列表里出现当前这个签名版本的截墨，而不是只有历史条目。
+        if preferences.enableElementSnap, !ElementSnapper.isAuthorized {
+            _ = ElementSnapper.requestAuthorizationIfNeeded()
+            AppLogger.capture.info("启动时请求辅助功能授权（元素级捕获已开启）")
+        }
+
         AppLogger.app.info("截墨（Jiemo）启动完成")
     }
 
@@ -304,8 +311,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         completion(nil)
                     }
                 },
-                onClose: {},
-                onCloseAll: {},
+                onClose: {
+                    // 恢复出来的贴图必须真正能关：以前这里传空闭包，
+                    // 导致双击 / Esc 都走 onCloseCallback 却什么都不做，窗口永远消不掉。
+                    // close(id:) 内部会 teardown(notifyClosed: true)，进而触发 onClosed 清理持久化记录。
+                    PinWindowManager.shared.close(id: snapshot.id)
+                },
+                onCloseAll: {
+                    PinWindowManager.shared.closeAll()
+                },
                 onClosed: { [weak self] in
                     self?.captureCoordinator?.removePinPersistence(id: snapshot.id)
                 }

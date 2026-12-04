@@ -84,23 +84,9 @@ private struct GeneralSettingsTab: View {
                     }
 
                 if preferences.enableElementSnap {
-                    HStack(spacing: 6) {
-                        Image(systemName: ElementSnapper.isAuthorized
-                              ? "checkmark.circle.fill"
-                              : "exclamationmark.triangle.fill")
-                            .foregroundStyle(ElementSnapper.isAuthorized ? .green : .orange)
-                        Text(ElementSnapper.isAuthorized ? "辅助功能已授权" : "尚未授权，元素捕获不会生效")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if !ElementSnapper.isAuthorized {
-                            Button("去授权") {
-                                _ = ElementSnapper.requestAuthorizationIfNeeded()
-                                PermissionService.openAccessibilitySettings()
-                            }
-                            .buttonStyle(.link)
-                            .font(.caption)
-                        }
-                    }
+                    // 授权状态会被系统随时改变（用户去系统设置里勾选/取消），
+                    // 只在 body 里读一次会一直显示旧状态，必须监听激活通知实时刷新。
+                    AccessibilityStatusRow()
                 }
 
                 Text("元素级捕获需要「辅助功能」权限；不可用时自动回退到窗口吸附。按住 ⌘ 可临时关闭。")
@@ -581,5 +567,54 @@ private struct ThirdPartyNoticesView: View {
             .padding(12)
         }
         .frame(width: 480, height: 380)
+    }
+}
+
+// MARK: - 辅助功能授权状态
+
+/// 实时反映「辅助功能」授权状态
+///
+/// 系统授权是在 App 之外变更的（用户去系统设置勾选），只读一次必然显示旧值。
+/// 这里在窗口激活 / 定时器触发时重新检测，授权完成后无需重启 App 就能看到绿勾。
+private struct AccessibilityStatusRow: View {
+
+    @State private var isAuthorized = ElementSnapper.isAuthorized
+    @State private var justGranted = false
+
+    private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: isAuthorized ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(isAuthorized ? .green : .orange)
+            Text(isAuthorized
+                 ? (justGranted ? "已授权，元素捕获即刻生效" : "辅助功能已授权")
+                 : "尚未授权，元素捕获不会生效")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if !isAuthorized {
+                Button("去授权") {
+                    _ = ElementSnapper.requestAuthorizationIfNeeded()
+                    PermissionService.openAccessibilitySettings()
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+        }
+        .onReceive(timer) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(
+            for: NSApplication.didBecomeActiveNotification
+        )) { _ in refresh() }
+        .task { refresh() }
+    }
+
+    private func refresh() {
+        let now = ElementSnapper.isAuthorized
+        guard now != isAuthorized else { return }
+        isAuthorized = now
+        if now {
+            justGranted = true
+            AppLogger.capture.info("辅助功能授权状态变化：已授权")
+        }
     }
 }

@@ -23,6 +23,10 @@ struct SelectionToolbarView: View {
         .animation(.spring(response: 0.22, dampingFraction: 0.86), value: editorState.shouldShowSecondaryBar)
         .animation(.easeOut(duration: 0.14), value: editorState.isBeautifyPanelOpen)
         .animation(.easeOut(duration: 0.12), value: editorState.effectiveStyleKind)
+        // 工具条浮在任意截图内容之上，不能跟随系统主题：
+        // 浅色外观下半透明材质压在深色截图上会被抬成中灰，而图标是黑色，
+        // 实测对比度只有 3.09:1，图标几乎看不清。固定深色 HUD 才能保证任何背景下的可读性。
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -33,13 +37,19 @@ private struct MacOSFloatingSurface: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .background(.ultraThinMaterial, in: .rect(cornerRadius: cornerRadius))
+            // 先铺一层深色底：截图上可能是任意颜色，纯半透明材质在浅色内容上会变白，
+            // 图标（浅色）随之失去对比。固定深底 + 材质保留毛玻璃质感，同时保证对比度稳定。
+            .background {
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .fill(Color.black.opacity(0.42))
+                    .background(.ultraThinMaterial, in: .rect(cornerRadius: cornerRadius))
+            }
             .overlay {
                 // 细腻双层边框：顶部高光发丝线 + 外圈柔和边框，还原 macOS 原生浮层质感
                 RoundedRectangle(cornerRadius: cornerRadius)
                     .strokeBorder(
                         LinearGradient(
-                            colors: [.white.opacity(0.32), .primary.opacity(0.14)],
+                            colors: [.white.opacity(0.22), .white.opacity(0.06)],
                             startPoint: .top,
                             endPoint: .bottom
                         ),

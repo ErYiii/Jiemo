@@ -308,6 +308,10 @@ final class CanvasView: NSView {
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         hosting.isHidden = true
+        // 材质（ultraThinMaterial）由 AppKit 的 NSVisualEffectView 渲染，跟随的是
+        // 视图 appearance 而不是 SwiftUI 的 colorScheme。系统处于浅色时若不定死，
+        // 工具条会变成中灰底 + 深色图标，落在深色截图上对比度只有 3:1，几乎看不清。
+        hosting.appearance = NSAppearance(named: .darkAqua)
         if let container = externalToolbarContainer {
             container.addSubview(hosting)
         } else {

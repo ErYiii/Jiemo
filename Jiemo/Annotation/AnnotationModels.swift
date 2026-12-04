@@ -122,6 +122,9 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
     /// 按键字符反查对应工具（同时兼容字母键与数字键 1~9）
     static func fromShortcut(_ character: String) -> AnnotationKind? {
         let upper = character.uppercased()
+        // 空字符串必须直接返回 nil：新工具的 digitShortcut 为空串，
+        // 否则 "" == "" 会误命中直线 / 橡皮擦。
+        guard !upper.isEmpty else { return nil }
         return Self.allCases.first { $0.shortcutKey == upper || $0.digitShortcut == upper }
     }
 }

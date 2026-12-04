@@ -118,10 +118,13 @@ final class CaptureHistoryStore {
     /// 启动时清理索引中图片已丢失的记录
     func pruneMissingFiles() {
         let before = entries.count
-        entries = entries.filter { fileManager.fileExists(atPath: imageURL(for: $0).path) }
+        entries = entries.filter { entry in
+            self.fileManager.fileExists(atPath: self.imageURL(for: entry).path)
+        }
         if entries.count != before {
             persistIndex()
-            AppLogger.app.info("截图历史清理失效记录：\(before - entries.count, privacy: .public) 条")
+            let removed = before - entries.count
+            AppLogger.app.info("截图历史清理失效记录：\(removed, privacy: .public) 条")
         }
     }
 

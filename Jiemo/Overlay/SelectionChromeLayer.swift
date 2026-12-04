@@ -9,7 +9,7 @@ import QuartzCore
 /// 作为 `CanvasView` 的第 0 个子图层插入：位于画布自身绘制内容（标注）之上、
 /// 工具条 / 放大镜等子视图之下。宿主视图为 flipped，本图层使用顶左坐标。
 @MainActor
-final class SelectionChromeLayer: CALayer {
+final class SelectionChromeLayer: CALayer, @unchecked Sendable {
 
     private static let handleRadius: CGFloat = 3.5
 
@@ -25,7 +25,8 @@ final class SelectionChromeLayer: CALayer {
 
     override init() {
         super.init()
-        MainActor.assumeIsolated {
+        // 只在主线程创建；显式承担「已在主线程」的约定，兼容 Swift 6.0 / 6.1 的隔离诊断
+        MainActor.assumeIsolated { [self] in
             setup()
         }
     }

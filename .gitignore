@@ -14,6 +14,12 @@ build/
 .swiftpm/
 Package.resolved
 
+# 无 Xcode 环境下的本地验证脚手架（不参与正式构建）
+Package.swift
+TestSupport/
+TestRunnerBuild/
+AppEntry/
+
 # 产物
 *.dmg
 *.app

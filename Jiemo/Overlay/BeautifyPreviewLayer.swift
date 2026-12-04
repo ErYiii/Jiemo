@@ -12,7 +12,7 @@ import QuartzCore
 ///
 /// 坐标系与宿主 `OverlayBackdropView` 一致（左下原点）；对外接口接收顶左坐标并内部换算。
 @MainActor
-final class BeautifyPreviewLayer: CALayer {
+final class BeautifyPreviewLayer: CALayer, @unchecked Sendable {
 
     private static let noAnimations: [String: CAAction] = [
         "position": NSNull(), "bounds": NSNull(), "frame": NSNull(), "path": NSNull(),
@@ -56,7 +56,9 @@ final class BeautifyPreviewLayer: CALayer {
 
     override init() {
         super.init()
-        MainActor.assumeIsolated {
+        // 该图层只在主线程创建；CALayer 的初始化必须留在 nonisolated 的 init 中完成。
+        // 这里显式承担「已在主线程」的约定，兼容 Swift 6.0 / 6.1 两种编译器的隔离诊断。
+        MainActor.assumeIsolated { [self] in
             setup()
         }
     }

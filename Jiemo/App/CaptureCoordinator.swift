@@ -179,7 +179,7 @@ final class CaptureCoordinator {
             items: [],
             beautify: BeautifyConfig()
         )
-        return ReopenableCapture(snapshot: snapshot, document: document, compressAfter: pinSessionBitmapLifetime)
+        return ReopenableCapture(snapshot: snapshot, document: document, compressAfter: Self.pinSessionBitmapLifetime)
     }
 
     /// 标注历史截图
@@ -270,18 +270,20 @@ final class CaptureCoordinator {
             targetURL = url
         }
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
+        // 合成与编码放后台；主线程相关状态先取值，避免跨 actor 访问
+        let outputColorSpace = preferences.exportColorProfile.outputColorSpace
+        let quality = preferences.exportQuality
+        Task.detached(priority: .userInitiated) {
             do {
                 let composed = try ExportService.composeImage(
                     snapshot: snapshot,
                     document: document,
-                    outputColorSpace: self.preferences.exportColorProfile.outputColorSpace
+                    outputColorSpace: outputColorSpace
                 )
                 let data = try ExportService.encode(
                     image: composed,
                     format: format,
-                    quality: self.preferences.exportQuality,
+                    quality: quality,
                     backingScale: snapshot.backingScaleFactor
                 )
                 try data.write(to: targetURL, options: .atomic)
@@ -365,15 +367,17 @@ final class CaptureCoordinator {
         let displayID = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
             .map { CGDirectDisplayID($0.uint32Value) } ?? 0
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+        let logicalW = CGFloat(cgImage.width) / 2.0
+        let logicalH = CGFloat(cgImage.height) / 2.0
         let origin = CGPoint(
-            x: visible.midX - cgImage.width / 4,
-            y: visible.midY - cgImage.height / 4
+            x: visible.midX - logicalW / 2,
+            y: visible.midY - logicalH / 2
         )
         let snapshot = PinnedSnapshot(
             id: id,
             imageFileName: fileName,
             originX: Double(origin.x), originY: Double(origin.y),
-            width: Double(cgImage.width / 2), height: Double(cgImage.height / 2),
+            width: Double(logicalW), height: Double(logicalH),
             zoom: 1, opacity: 1, ignoresMouseEvents: false, displayID: displayID
         )
         PinWindowManager.shared.pin(

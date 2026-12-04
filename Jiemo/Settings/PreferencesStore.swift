@@ -145,37 +145,7 @@ enum ExportColorProfile: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-    /// 是否启用元素级捕获（AXUIElement 命中界面元素；失败时自动回退）
-    var enableElementSnap: Bool {
-        didSet { defaults.set(enableElementSnap, forKey: Keys.enableElementSnap) }
-    }
-
-    /// 截图历史保留条数（1...500，默认 50）
-    var historyLimit: Int {
-        didSet { defaults.set(historyLimit, forKey: Keys.historyLimit) }
-    }
-
-    /// 默认保存/另存为的图片格式
-    var exportFormat: ExportFormat {
-        didSet { defaults.set(exportFormat.rawValue, forKey: Keys.exportFormat) }
-    }
-
-    /// 有损格式的质量档位（0.5...1.0）
-    var exportQuality: Double {
-        didSet { defaults.set(exportQuality, forKey: Keys.exportQuality) }
-    }
-
-    /// 延时截图的倒计时秒数（3 / 5 / 10）
-    var delayedCaptureDuration: TimeInterval {
-        didSet { defaults.set(delayedCaptureDuration, forKey: Keys.delayedCaptureDuration) }
-    }
-
-    /// 是否跨应用重启恢复贴图
-    var persistPins: Bool {
-        didSet { defaults.set(persistPins, forKey: Keys.persistPins) }
-    }
-
-    /// 上次截图区域的持久化快照，用于“重截上次区域”
+/// 上次截图区域的持久化快照，用于“重截上次区域”
     struct LastCaptureRegion: Codable, Equatable, Sendable {
     let displayID: UInt32
     let x: Double
@@ -245,6 +215,36 @@ final class PreferencesStore {
     }
 
     private let defaults: UserDefaults
+
+    /// 是否启用元素级捕获（AXUIElement 命中界面元素；失败时自动回退）
+    var enableElementSnap: Bool {
+        didSet { defaults.set(enableElementSnap, forKey: Keys.enableElementSnap) }
+    }
+
+    /// 截图历史保留条数（默认 50）
+    var historyLimit: Int {
+        didSet { defaults.set(historyLimit, forKey: Keys.historyLimit) }
+    }
+
+    /// 默认保存/另存为的图片格式
+    var exportFormat: ExportFormat {
+        didSet { defaults.set(exportFormat.rawValue, forKey: Keys.exportFormat) }
+    }
+
+    /// 有损格式的质量档位（0.5...1.0）
+    var exportQuality: Double {
+        didSet { defaults.set(exportQuality, forKey: Keys.exportQuality) }
+    }
+
+    /// 延时截图的倒计时秒数（3 / 5 / 10）
+    var delayedCaptureDuration: TimeInterval {
+        didSet { defaults.set(delayedCaptureDuration, forKey: Keys.delayedCaptureDuration) }
+    }
+
+    /// 是否跨应用重启恢复贴图
+    var persistPins: Bool {
+        didSet { defaults.set(persistPins, forKey: Keys.persistPins) }
+    }
 
     /// 默认保存目录路径
     var saveDirectoryPath: String {

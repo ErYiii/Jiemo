@@ -4,6 +4,7 @@ import XCTest
 /// 延时截图状态机（spec 001 US7）
 final class DelayedCaptureTests: XCTestCase {
 
+    @MainActor
     func testAvailableDurationsDefault() {
         XCTAssertTrue(DelayedCaptureService.availableDurations.contains(3))
         XCTAssertTrue(DelayedCaptureService.availableDurations.contains(5))

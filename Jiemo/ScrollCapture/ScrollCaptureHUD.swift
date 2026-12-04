@@ -222,27 +222,39 @@ struct ScrollCaptureHUDView: View {
 }
 
 /// 提示条底板：macOS 26 用 Liquid Glass，更早的系统用磨砂材质加细描边
+///
+/// `glassEffect` 只在 macOS 26 SDK 中提供；用旧版 SDK（CommandLineTools / 早期 Xcode）
+/// 编译时编译器版本低于 6.2，走磨砂分支，保证同一份源码在两种工具链下都能构建。
 private struct HUDSurface: ViewModifier {
     func body(content: Content) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             content
                 .glassEffect(.regular, in: .capsule)
         } else {
-            content
-                .background(.regularMaterial, in: Capsule())
-                .overlay {
-                    Capsule()
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [.white.opacity(0.3), .primary.opacity(0.12)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.8
-                        )
-                }
-                .shadow(color: .black.opacity(0.22), radius: 12, x: 0, y: 4)
+            frosted(content)
         }
+        #else
+        frosted(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func frosted(_ content: Content) -> some View {
+        content
+            .background(.regularMaterial, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.3), .primary.opacity(0.12)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.8
+                    )
+            }
+            .shadow(color: .black.opacity(0.22), radius: 12, x: 0, y: 4)
     }
 }
 

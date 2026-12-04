@@ -586,7 +586,16 @@ final class ScrollTransposeTests: XCTestCase {
 
     private static func rgb(of image: CGImage) -> [UInt8] {
         let all = bytes(of: image)
-        return stride(from: 0, to: all.count, by: 4).flatMap { [all[$0], all[$0 + 1], all[$0 + 2]] }
+        var result: [UInt8] = []
+        result.reserveCapacity(all.count / 4 * 3)
+        var index = 0
+        while index + 2 < all.count {
+            result.append(all[index])
+            result.append(all[index + 1])
+            result.append(all[index + 2])
+            index += 4
+        }
+        return result
     }
 }
 

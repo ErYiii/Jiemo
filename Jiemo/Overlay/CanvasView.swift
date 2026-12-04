@@ -1008,6 +1008,7 @@ final class CanvasView: NSView {
     // MARK: - 标注绘制与内联文字
 
     private func beginDrawingAnnotation(tool: AnnotationKind, at pointInSelection: CGPoint) {
+        let style = editorState.style
         // 橡皮擦：按下即删除命中标注，并进入 drawing 交互以便拖动连续擦除
         if tool == .eraser {
             let draft = Annotation(
@@ -1020,7 +1021,6 @@ final class CanvasView: NSView {
             return
         }
         selectAnnotation(nil)
-        let style = editorState.style
 
         switch tool {
         case .text:
@@ -1070,6 +1070,10 @@ final class CanvasView: NSView {
                 style: style
             )
             annotationInteraction = .drawing(kind: tool, startInSelection: pointInSelection, draft: draft)
+
+        case .eraser:
+            // 已在上方提前处理并 return；此处仅为 switch 穷尽性
+            break
         }
     }
 

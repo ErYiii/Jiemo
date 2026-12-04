@@ -49,8 +49,11 @@ final class PinPersistenceTests: XCTestCase {
         store.upsert(snapshot)
         XCTAssertEqual(store.snapshots.count, 1)
 
-        var updated = snapshot
-        updated.originX = 88
+        let updated = PinnedSnapshot(
+            id: id, imageFileName: "x.png",
+            originX: 88, originY: 0, width: 100, height: 100,
+            zoom: 1, opacity: 1, ignoresMouseEvents: false, displayID: 1
+        )
         store.upsert(updated)
         XCTAssertEqual(store.snapshots.count, 1)
         XCTAssertEqual(store.snapshots.first?.originX, 88)

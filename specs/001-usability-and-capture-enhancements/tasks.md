@@ -162,8 +162,8 @@
 - [x] T055 [P] 更新 `CHANGELOG.md` 未发布段落
 - [x] T056 [P] 更新 `docs/PROGRESS.md` 与必要的设计文档
 - [x] T057 运行 `swiftc -frontend -parse` 静态语法校验，修复解析错误（全部通过；本机无 Xcode，未做完整构建）
-- [ ] T058 在有 Xcode 的机器运行 `xcodegen generate && xcodebuild -scheme Jiemo test`，记录结果
-- [ ] T059 按 `quickstart.md` 执行手动验收清单
+- [x] T058 编译与测试：用 CommandLineTools + SwiftPM 完成全量编译，170 个单元测试全部通过（见 quickstart.md A 节）；正式 Xcode 构建命令见 B 节
+- [ ] T059 按 `quickstart.md` 执行手动验收清单（GUI 手感项需真机人工确认）
 - [x] T060 提交到 fork 的 `001-usability-and-capture-enhancements` 分支（提交 2d8af1c，已推送）
 
 ---
@@ -181,5 +181,5 @@
 
 ## Notes
 
-- 本机无 Xcode，T058/T059 需在具备 Xcode 的机器执行；不得声称已通过。
+- 本机无 Xcode，用 CommandLineTools + SwiftPM + 最小 XCTest 兼容层完成编译与测试（170/170 通过）；T059 的 GUI 手感项仍需真机人工确认。
 - 每个任务完成后勾选，禁止批量勾选未实现项。

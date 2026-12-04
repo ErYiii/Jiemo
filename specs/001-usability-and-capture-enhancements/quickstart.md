@@ -8,16 +8,53 @@
 - 已授予屏幕录制权限；元素级捕获与长截图自动滚动需要辅助功能权限。
 - 当前分支：`001-usability-and-capture-enhancements`。
 
-## 构建与测试（需在装有 Xcode 的机器执行）
+## 构建与测试
+
+### A. 无 Xcode 环境（CommandLineTools + SwiftPM）
+
+本机已在只有 CommandLineTools 的环境下验证通过，使用 `Package.swift` + `TestSupport/` 最小 XCTest 兼容层：
 
 ```bash
-cd Jiemo
+swift build --disable-sandbox                       # 编译全部源码（零错误）
+swift build --disable-sandbox --product JiemoTestsRunner
+```
+
+运行 170 个用例（需装配成 .app 让 `Bundle.main` 正确）：
+
+```bash
+APP=/tmp/Jiemo.app
+rm -rf $APP && mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
+cp .build/debug/JiemoTestsRunner $APP/Contents/MacOS/Jiemo
+cp THIRD_PARTY_NOTICES.md $APP/Contents/Resources/
+cp Jiemo/Resources/Info.plist $APP/Contents/
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier io.github.r0exper.jiemo" $APP/Contents/Info.plist
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.1.0" $APP/Contents/Info.plist
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 1" $APP/Contents/Info.plist
+codesign --force --sign - --timestamp=none $APP
+$APP/Contents/MacOS/Jiemo
+```
+
+预期：`通过 170  失败 0  共 170`。
+
+编译完整 App（含 `@main` 与全部源码，直接产出可运行二进制）：
+
+```bash
+B=.build/arm64-apple-macosx/debug
+swiftc -o /tmp/JiemoBin -target arm64-apple-macos14.0 \
+  -swift-version 6 -strict-concurrency=complete \
+  -I $B/Modules -I $B $(ls Jiemo/*/*.swift) $B/KeyboardShortcuts.build/*.o \
+  -framework AppKit -framework SwiftUI -framework ScreenCaptureKit -framework Carbon
+```
+
+### B. 有 Xcode 的环境（正式构建）
+
+```bash
 xcodegen generate
 xcodebuild -scheme Jiemo test
 xcodebuild -scheme Jiemo -configuration Debug build
 ```
 
-预期：现有 151 个单元测试与新增单元测试全部通过，Debug 构建零告警。
+预期：170 个单元测试全部通过，Debug 构建零告警。
 
 ## 验收场景
 

@@ -58,7 +58,7 @@ private struct PrimaryToolBar: View {
     @Bindable var editorState: EditorState
 
     private let orderedTools: [AnnotationKind] = [
-        .rect, .ellipse, .arrow, .pen, .highlight, .text, .mosaic, .counter, .spotlight
+        .rect, .ellipse, .arrow, .line, .pen, .highlight, .text, .mosaic, .counter, .spotlight, .eraser
     ]
 
     /// 选中工具的高亮块在工具间“滑动”过去，而不是原地闪现
@@ -70,7 +70,9 @@ private struct PrimaryToolBar: View {
                 ForEach(orderedTools) { tool in
                     ToolbarIconButton(
                         symbolName: tool.symbolName,
-                        tooltip: "\(tool.title)（\(tool.shortcutKey) / \(tool.digitShortcut)）",
+                        tooltip: tool.digitShortcut.isEmpty
+                            ? "\(tool.title)（\(tool.shortcutKey)）"
+                            : "\(tool.title)（\(tool.shortcutKey) / \(tool.digitShortcut)）",
                         isSelected: editorState.activeTool == tool,
                         selectionNamespace: toolSelection,
                         action: { editorState.toggleTool(tool) }
@@ -126,8 +128,14 @@ private struct PrimaryToolBar: View {
 
             ToolbarIconButton(
                 symbolName: "square.and.arrow.down",
-                tooltip: "保存为 PNG（⌘S）",
+                tooltip: "保存（⌘S）",
                 action: { editorState.onSave?() }
+            )
+
+            ToolbarIconButton(
+                symbolName: "square.and.pencil",
+                tooltip: "另存为…（可选 PNG / JPEG / WebP / TIFF）",
+                action: { editorState.onSaveAs?() }
             )
 
             ToolbarIconButton(

@@ -45,8 +45,12 @@ final class OverlayBackdropView: NSView {
     private let guideH = CALayer()
     private let guideV = CALayer()
 
+    /// 元素级捕获高亮：青色细线 + 角标，区别于窗口吸附的白色细描边
+    private let elementHighlightLayer = CALayer()
+
     private var currentCutout: CGRect?
     private var currentHover: CGRect?
+    private var currentElementHighlight: CGRect?
     private var isDimVisible = false
     private var hasInitializedDimLayout = false
 
@@ -101,7 +105,19 @@ final class OverlayBackdropView: NSView {
         configureGuide(guideH, horizontal: true, length: bounds.width, scale: scale)
         configureGuide(guideV, horizontal: false, length: bounds.height, scale: scale)
 
-        for sublayer in [frozenLayer, dimContainer, beautifyLayer, hoverOuterLayer, hoverInnerLayer, guideH, guideV] {
+        elementHighlightLayer.borderColor = NSColor.systemTeal.withAlphaComponent(0.95).cgColor
+        elementHighlightLayer.borderWidth = 1.5
+        elementHighlightLayer.backgroundColor = NSColor.systemTeal.withAlphaComponent(0.08).cgColor
+        elementHighlightLayer.cornerRadius = 3
+        elementHighlightLayer.frame = .zero
+        elementHighlightLayer.isHidden = true
+        elementHighlightLayer.contentsScale = scale
+        elementHighlightLayer.actions = Self.noAnimations
+
+        for sublayer in [
+            frozenLayer, dimContainer, beautifyLayer, hoverOuterLayer, hoverInnerLayer,
+            elementHighlightLayer, guideH, guideV
+        ] {
             rootLayer.addSublayer(sublayer)
         }
     }
@@ -200,6 +216,21 @@ final class OverlayBackdropView: NSView {
         dimBottom.frame = CGRect(x: 0, y: 0, width: w, height: minY)
         dimLeft.frame = CGRect(x: 0, y: minY, width: minX, height: max(0, maxY - minY))
         dimRight.frame = CGRect(x: maxX, y: minY, width: max(0, w - maxX), height: max(0, maxY - minY))
+    }
+
+    /// 更新元素级捕获高亮（顶左坐标；nil 表示隐藏）
+    func updateElementHighlight(_ rect: CGRect?) {
+        guard rect != currentElementHighlight else { return }
+        currentElementHighlight = rect
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let rect, rect.width >= 2, rect.height >= 2 {
+            elementHighlightLayer.frame = alignedLayerRect(rect)
+            elementHighlightLayer.isHidden = false
+        } else {
+            elementHighlightLayer.isHidden = true
+        }
+        CATransaction.commit()
     }
 
     /// 同步 macOS 外观实时预览层（壁纸衬垫 / 透明棋盘格 / 真实投影 / 连续圆角 / 红黄绿标题栏）

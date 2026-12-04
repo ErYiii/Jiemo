@@ -14,6 +14,8 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
     case mosaic
     case counter
     case spotlight
+    case line
+    case eraser
 
     var id: String { rawValue }
 
@@ -29,6 +31,8 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
         case .mosaic: return "打码"
         case .counter: return "序号"
         case .spotlight: return "聚光灯"
+        case .line: return "直线"
+        case .eraser: return "橡皮擦"
         }
     }
 
@@ -44,6 +48,8 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
         case .mosaic: return "M"
         case .counter: return "N"
         case .spotlight: return "S"
+        case .line: return "I"
+        case .eraser: return "E"
         }
     }
 
@@ -59,6 +65,8 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
         case .mosaic: return "7"
         case .counter: return "8"
         case .spotlight: return "9"
+        // 1~9 已分配给原有九种工具，新工具只用字母键
+        case .line, .eraser: return ""
         }
     }
 
@@ -75,13 +83,15 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
         case .mosaic: return "checkerboard.rectangle"
         case .counter: return "1.circle"
         case .spotlight: return "light.max"
+        case .line: return "line.diagonal"
+        case .eraser: return "eraser"
         }
     }
 
     /// 是否支持颜色选择
     var supportsColor: Bool {
         switch self {
-        case .mosaic, .spotlight: return false
+        case .mosaic, .spotlight, .eraser: return false
         default: return true
         }
     }
@@ -89,7 +99,7 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
     /// 是否支持线宽选择
     var supportsLineWidth: Bool {
         switch self {
-        case .rect, .ellipse, .arrow, .pen, .highlight: return true
+        case .rect, .ellipse, .arrow, .pen, .highlight, .line: return true
         default: return false
         }
     }
@@ -424,7 +434,7 @@ struct Annotation: Identifiable, Equatable, Sendable {
     /// 计算用于渲染选中框与命中测试的有效包围盒
     var effectiveBounds: CGRect {
         switch kind {
-        case .arrow, .pen, .highlight:
+        case .arrow, .pen, .highlight, .line:
             if !points.isEmpty {
                 return GeometryHelpers.boundingBox(of: points)
             }

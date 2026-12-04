@@ -75,7 +75,73 @@ private struct GeneralSettingsTab: View {
                     Toggle("完成时显示轻量底部提示胶囊", isOn: $preferences.showToastFeedback)
                 }
 
-                Toggle("默认显示像素放大镜（平时按 L 可随时呼出）", isOn: $preferences.showMagnifier)
+                Toggle("默认显示像素放大镜（平时按 L 可随时开关）", isOn: $preferences.showMagnifier)
+
+                Toggle("元素级捕获：悬停高亮按钮等控件，单击精确截取", isOn: $preferences.enableElementSnap)
+
+                Text("元素级捕获需要「辅助功能」权限；不可用时自动回退到窗口吸附。按住 ⌘ 可临时关闭。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("截图历史与贴图") {
+                Picker("历史保留张数", selection: $preferences.historyLimit) {
+                    Text("20 张").tag(20)
+                    Text("50 张").tag(50)
+                    Text("100 张").tag(100)
+                    Text("200 张").tag(200)
+                }
+
+                Toggle("重启后恢复贴图位置与大小", isOn: $preferences.persistPins)
+
+                Text("贴图右键可开启鼠标穿透；穿透后请用菜单栏「关闭全部贴图」收回。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("导出格式") {
+                Picker("默认图片格式", selection: $preferences.exportFormat) {
+                    ForEach(ExportFormat.allCases) { format in
+                        Text(format.title).tag(format)
+                    }
+                }
+
+                if preferences.exportFormat.supportsQuality {
+                    Slider(
+                        value: Binding(
+                            get: { preferences.exportQuality },
+                            set: { preferences.exportQuality = ExportFormat.clampQuality($0) }
+                        ),
+                        in: 0.5...1.0,
+                        step: 0.05
+                    ) {
+                        Text("压缩质量")
+                    }
+                    Text("当前质量 \(Int((preferences.exportQuality * 100).rounded()))%")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let note = preferences.exportFormat.transparencyNote {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Text("工具条上的「另存为…」可单次指定路径与格式，不改变这里的默认设置。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("延时截图") {
+                Picker("倒计时", selection: $preferences.delayedCaptureDuration) {
+                    ForEach(DelayedCaptureService.availableDurations, id: \.self) { seconds in
+                        Text("\(Int(seconds)) 秒").tag(seconds)
+                    }
+                }
+                Text("倒计时期间可移动鼠标摆好画面，按 Esc 取消。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("保存与文件命名") {
@@ -178,6 +244,9 @@ private struct ShortcutsSettingsTab: View {
                 KeyboardShortcuts.Recorder("全屏截图（当前鼠标屏）", name: .captureFullScreen)
                 KeyboardShortcuts.Recorder("重截上次区域", name: .captureLastRegion)
                 KeyboardShortcuts.Recorder("长截图（滚动拼接）", name: .captureScrolling)
+                KeyboardShortcuts.Recorder("截图并钉图", name: .captureAndPin)
+                KeyboardShortcuts.Recorder("贴图上次截图", name: .pinLastCapture)
+                KeyboardShortcuts.Recorder("延时截图", name: .delayedCapture)
             }
 
             Section("一键切换顺手方案") {
@@ -188,7 +257,10 @@ private struct ShortcutsSettingsTab: View {
                             .captureRegionAndAnnotate,
                             .captureFullScreen,
                             .captureLastRegion,
-                            .captureScrolling
+                            .captureScrolling,
+                            .captureAndPin,
+                            .pinLastCapture,
+                            .delayedCapture
                         )
                     }
 
@@ -198,6 +270,9 @@ private struct ShortcutsSettingsTab: View {
                         KeyboardShortcuts.setShortcut(.init(.f, modifiers: [.option]), for: .captureFullScreen)
                         KeyboardShortcuts.setShortcut(.init(.r, modifiers: [.option]), for: .captureLastRegion)
                         KeyboardShortcuts.setShortcut(.init(.l, modifiers: [.option]), for: .captureScrolling)
+                        KeyboardShortcuts.setShortcut(.init(.p, modifiers: [.option]), for: .captureAndPin)
+                        KeyboardShortcuts.setShortcut(.init(.v, modifiers: [.option]), for: .pinLastCapture)
+                        KeyboardShortcuts.setShortcut(.init(.d, modifiers: [.option]), for: .delayedCapture)
                     }
 
                     Button("经典（⌥⌘A / E）") {
@@ -206,6 +281,9 @@ private struct ShortcutsSettingsTab: View {
                         KeyboardShortcuts.setShortcut(.init(.f, modifiers: [.option, .command]), for: .captureFullScreen)
                         KeyboardShortcuts.setShortcut(.init(.r, modifiers: [.option, .command]), for: .captureLastRegion)
                         KeyboardShortcuts.setShortcut(.init(.l, modifiers: [.option, .command]), for: .captureScrolling)
+                        KeyboardShortcuts.setShortcut(.init(.p, modifiers: [.option, .command]), for: .captureAndPin)
+                        KeyboardShortcuts.setShortcut(.init(.v, modifiers: [.option, .command]), for: .pinLastCapture)
+                        KeyboardShortcuts.setShortcut(.init(.d, modifiers: [.option, .command]), for: .delayedCapture)
                     }
                 }
 

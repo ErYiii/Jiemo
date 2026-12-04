@@ -32,6 +32,24 @@ extension KeyboardShortcuts.Name {
         default: .init(.l, modifiers: [.control, .shift])
     )
 
+    /// 截图并钉图（默认 ⌃⇧P）：一键启动截图，框选松手后直接贴图（FR-005）
+    static let captureAndPin = Self(
+        "captureAndPin",
+        default: .init(.p, modifiers: [.control, .shift])
+    )
+
+    /// 贴图上次截图（默认 ⌃⇧V）：不打开菜单栏，直接把最近一次截图钉到屏幕（FR-006）
+    static let pinLastCapture = Self(
+        "pinLastCapture",
+        default: .init(.v, modifiers: [.control, .shift])
+    )
+
+    /// 延时截图（默认 ⌃⇧D）：倒计时结束后自动截图（FR-019）
+    static let delayedCapture = Self(
+        "delayedCapture",
+        default: .init(.d, modifiers: [.control, .shift])
+    )
+
     /// 当前区域截图快捷键的显示文本（如 “⌃⇧A”），未设置时为 nil
     @MainActor
     static var captureRegionDisplay: String? {

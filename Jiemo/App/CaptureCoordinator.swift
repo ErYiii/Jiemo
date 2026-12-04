@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import ImageIO
 @preconcurrency import ScreenCaptureKit
 
 /// 截图会话协调器：负责权限校验、并发抓屏、覆盖层呈现、导出、悬浮快捷卡片、贴图置顶与二次标注
@@ -7,6 +8,7 @@ import CoreGraphics
 final class CaptureCoordinator {
 
     private let preferences: PreferencesStore
+    private let historyStore = CaptureHistoryStore.shared
     private let overlayController = OverlayController()
     private var isCapturing: Bool = false
     /// 进行中的长截图会话（同一时间最多一个）
@@ -41,7 +43,8 @@ final class CaptureCoordinator {
         preselectedRegion: LastCaptureRegion? = nil,
         forceAnnotateInPlace: Bool = false,
         launchesScrollCapture: Bool = false,
-        waitForMenuDismiss: Bool = false
+        waitForMenuDismiss: Bool = false,
+        pinAfterSelection: Bool = false
     ) {
         // 长截图进行中：其它截图快捷键一律忽略，避免冻结画面盖住正在滚动的页面
         guard scrollSession == nil else { return }
@@ -92,18 +95,26 @@ final class CaptureCoordinator {
                     preselectedRegion: effectivePreselected,
                     forceAnnotateInPlace: forceAnnotateInPlace && (effectivePreselected != nil || preselectedRegion == nil),
                     onConfirm: { snapshot, document in
-                        self.handleExport(
-                            snapshot: snapshot,
-                            document: document,
-                            overrideAction: nil
-                        )
+                        if pinAfterSelection {
+                            self.handlePin(snapshot: snapshot, document: document)
+                        } else {
+                            self.handleExport(
+                                snapshot: snapshot,
+                                document: document,
+                                overrideAction: nil
+                            )
+                        }
                     },
                     onCopy: { snapshot, document in
-                        self.handleExport(
-                            snapshot: snapshot,
-                            document: document,
-                            overrideAction: .copyOnly
-                        )
+                        if pinAfterSelection {
+                            self.handlePin(snapshot: snapshot, document: document)
+                        } else {
+                            self.handleExport(
+                                snapshot: snapshot,
+                                document: document,
+                                overrideAction: .copyOnly
+                            )
+                        }
                     },
                     onSave: { snapshot, document in
                         self.handleExport(
@@ -111,6 +122,9 @@ final class CaptureCoordinator {
                             document: document,
                             overrideAction: .saveOnly
                         )
+                    },
+                    onSaveAs: { snapshot, document in
+                        self.handleSaveAs(snapshot: snapshot, document: document)
                     },
                     onPin: { snapshot, document in
                         self.handlePin(snapshot: snapshot, document: document)
@@ -137,6 +151,262 @@ final class CaptureCoordinator {
                 )
             }
         }
+    }
+
+    // MARK: - 截图历史操作（FR-013）
+
+    /// 从历史记录构造可重开会话：把成品图当作整屏快照，选区覆盖全图
+    private func sessionForHistoryEntry(_ entry: HistoryEntry) -> ReopenableCapture? {
+        guard let data = historyStore.imageData(for: entry),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let size = CGSize(width: image.width, height: image.height)
+        let screen = NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+                .map { CGDirectDisplayID($0.uint32Value) == entry.displayID } ?? false
+        } ?? NSScreen.main
+        let frame = screen?.frame ?? CGRect(origin: .zero, size: size)
+        let snapshot = CaptureSnapshot(
+            id: entry.displayID,
+            screenFrameAppKit: frame,
+            displayBoundsTopLeft: CGRect(origin: .zero, size: size),
+            backingScaleFactor: 2.0,
+            image: image,
+            windows: []
+        )
+        let document = AnnotationDocument(
+            selection: CGRect(origin: .zero, size: size),
+            items: [],
+            beautify: BeautifyConfig()
+        )
+        return ReopenableCapture(snapshot: snapshot, document: document, compressAfter: pinSessionBitmapLifetime)
+    }
+
+    /// 标注历史截图
+    func annotateHistoryEntry(_ entry: HistoryEntry) {
+        guard let session = sessionForHistoryEntry(entry) else {
+            showSessionUnavailableToast()
+            return
+        }
+        reopenForAnnotation(session: session)
+    }
+
+    /// 贴图历史截图
+    func pinHistoryEntry(_ entry: HistoryEntry) {
+        guard let session = sessionForHistoryEntry(entry),
+              let snapshot = session.snapshot() else {
+            showSessionUnavailableToast()
+            return
+        }
+        handlePin(snapshot: snapshot, document: session.document)
+    }
+
+    /// 复制历史截图到剪贴板
+    func copyHistoryEntry(_ entry: HistoryEntry) {
+        guard let data = historyStore.imageData(for: entry) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setData(data, forType: .png)
+        HUDToastPresenter.shared.show(
+            icon: "checkmark.circle.fill",
+            title: "已复制到剪贴板",
+            subtitle: "截图历史"
+        )
+    }
+
+    /// 保存历史截图到默认目录
+    func saveHistoryEntry(_ entry: HistoryEntry) {
+        guard let data = historyStore.imageData(for: entry) else { return }
+        let url = preferences.saveDirectoryURL.appendingPathComponent(
+            ExportService.makeFileName(
+                template: preferences.fileNameTemplate,
+                pixelSize: CGSize(width: entry.pixelWidth, height: entry.pixelHeight)
+            )
+        )
+        do {
+            try data.write(to: url, options: .atomic)
+            HUDToastPresenter.shared.show(
+                icon: "checkmark.circle.fill",
+                title: "已保存截图",
+                subtitle: url.lastPathComponent
+            )
+        } catch {
+            HUDToastPresenter.shared.show(
+                icon: "exclamationmark.triangle.fill",
+                title: "保存失败",
+                subtitle: error.localizedDescription
+            )
+        }
+    }
+
+    /// 另存为：用户一次指定路径、文件名与格式（FR-008）
+    func handleSaveAs(snapshot: CaptureSnapshot, document: AnnotationDocument) {
+        let panel = NSSavePanel()
+        panel.title = "另存为截图"
+        // makeFileName 返回值自带 .png 后缀；这里按当前默认格式替换后缀，避免内容与后缀不一致
+        let baseName = (ExportService.makeFileName(
+            template: preferences.fileNameTemplate,
+            pixelSize: CGSize(
+                width: CGFloat(snapshot.image.width),
+                height: CGFloat(snapshot.image.height)
+            )
+        ) as NSString).deletingPathExtension
+        let defaultFormat = preferences.exportFormat
+        panel.nameFieldStringValue = "\(baseName).\(defaultFormat.fileExtension)"
+        panel.directoryURL = preferences.saveDirectoryURL
+        panel.allowedContentTypes = ExportFormat.allCases.map(\.utType)
+        panel.isExtensionHidden = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        // 以用户实际输入/选择的后缀为准；无后缀时补默认格式
+        let ext = url.pathExtension.lowercased()
+        let format = ExportFormat.fromFileExtension(ext) ?? defaultFormat
+        let targetURL: URL
+        if ext.isEmpty {
+            targetURL = url.appendingPathExtension(format.fileExtension)
+        } else if ExportFormat.fromFileExtension(ext) == nil {
+            // 未知后缀：保留用户文件名但改用所选格式的后缀，防止写出错误扩展名
+            targetURL = url.deletingPathExtension().appendingPathExtension(defaultFormat.fileExtension)
+        } else {
+            targetURL = url
+        }
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            do {
+                let composed = try ExportService.composeImage(
+                    snapshot: snapshot,
+                    document: document,
+                    outputColorSpace: self.preferences.exportColorProfile.outputColorSpace
+                )
+                let data = try ExportService.encode(
+                    image: composed,
+                    format: format,
+                    quality: self.preferences.exportQuality,
+                    backingScale: snapshot.backingScaleFactor
+                )
+                try data.write(to: targetURL, options: .atomic)
+                await MainActor.run {
+                    HUDToastPresenter.shared.show(
+                        icon: "checkmark.circle.fill",
+                        title: "已另存为",
+                        subtitle: targetURL.lastPathComponent
+                    )
+                }
+            } catch {
+                await MainActor.run {
+                    HUDToastPresenter.shared.show(
+                        icon: "exclamationmark.triangle.fill",
+                        title: "另存为失败",
+                        subtitle: error.localizedDescription
+                    )
+                }
+            }
+        }
+    }
+
+    /// 延时截图：倒计时结束后自动截取全屏（FR-019）
+    func startDelayedCapture() {
+        guard scrollSession == nil else { return }
+        guard !DelayedCaptureService.shared.isCounting else {
+            DelayedCaptureService.shared.cancel()
+            return
+        }
+        guard PermissionService.hasScreenCapturePermission() else {
+            onRequestPermissionGuide?()
+            return
+        }
+
+        let duration = preferences.delayedCaptureDuration
+        DelayedCaptureService.shared.start(
+            duration: duration,
+            onTick: { remaining in
+                HUDToastPresenter.shared.show(
+                    icon: "timer",
+                    title: "延时截图 \(remaining) 秒",
+                    subtitle: "把鼠标移到要截取的位置 · Esc 取消",
+                    duration: 1.05
+                )
+            },
+            onFire: { [weak self] in
+                self?.startFullScreenCapture()
+            }
+        )
+    }
+
+    /// 剪贴板贴图：把剪贴板中的图片直接钉到屏幕（FR-017）
+    func pinClipboardImage() {
+        guard let image = NSPasteboard.general.readObjects(forClasses: [NSImage.self], options: nil)?.first as? NSImage else {
+            HUDToastPresenter.shared.show(
+                icon: "info.circle.fill",
+                title: "剪贴板里没有图片",
+                subtitle: "先复制一张图片再试"
+            )
+            return
+        }
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            HUDToastPresenter.shared.show(
+                icon: "exclamationmark.triangle.fill",
+                title: "无法读取剪贴板图片",
+                subtitle: "该图片格式暂不支持贴图"
+            )
+            return
+        }
+        let id = UUID()
+        guard let pngData = try? ExportService.encodePNG(from: cgImage, backingScale: 2.0),
+              let fileName = PinPersistenceStore.shared.saveImage(pngData, id: id) else {
+            HUDToastPresenter.shared.show(
+                icon: "exclamationmark.triangle.fill",
+                title: "贴图失败",
+                subtitle: "无法保存图片数据"
+            )
+            return
+        }
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        let displayID = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+            .map { CGDirectDisplayID($0.uint32Value) } ?? 0
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+        let origin = CGPoint(
+            x: visible.midX - cgImage.width / 4,
+            y: visible.midY - cgImage.height / 4
+        )
+        let snapshot = PinnedSnapshot(
+            id: id,
+            imageFileName: fileName,
+            originX: Double(origin.x), originY: Double(origin.y),
+            width: Double(cgImage.width / 2), height: Double(cgImage.height / 2),
+            zoom: 1, opacity: 1, ignoresMouseEvents: false, displayID: displayID
+        )
+        PinWindowManager.shared.pin(
+            image: cgImage,
+            pngData: pngData,
+            backingScale: 2.0,
+            anchorRect: CGRect(origin: origin, size: snapshot.size),
+            id: id,
+            onReannotate: nil,
+            onSave: { [weak self] image, data, completion in
+                guard let self else { completion(nil); return }
+                Self.saveWithFeedbackAsync(
+                    pngData: data,
+                    directory: self.preferences.saveDirectoryURL,
+                    template: self.preferences.fileNameTemplate,
+                    pixelSize: CGSize(width: image.width, height: image.height),
+                    completion: completion
+                )
+            },
+            onClosed: { [weak self] in
+                self?.removePinPersistence(id: id)
+            }
+        )
+        if preferences.persistPins {
+            PinPersistenceStore.shared.upsert(snapshot)
+        }
+    }
+
+    /// 贴图关闭时移除持久化快照与图片文件
+    func removePinPersistence(id: UUID) {
+        guard let snapshot = PinPersistenceStore.shared.snapshots.first(where: { $0.id == id }) else { return }
+        PinPersistenceStore.shared.removeImage(fileName: snapshot.imageFileName)
+        PinPersistenceStore.shared.remove(id: id)
     }
 
     /// 立即取消正在进行的截图会话（显示器拔插 / 分辨率变化 / 睡眠 / 锁屏时调用）
@@ -247,6 +517,9 @@ final class CaptureCoordinator {
             },
             onSave: { snap, doc in
                 self.handleExport(snapshot: snap, document: doc, overrideAction: .saveOnly)
+            },
+            onSaveAs: { snap, doc in
+                self.handleSaveAs(snapshot: snap, document: doc)
             },
             onPin: { snap, doc in
                 self.handlePin(snapshot: snap, document: doc)
@@ -547,11 +820,13 @@ final class CaptureCoordinator {
                     height: cardTopLeft.height
                 )
 
+                let pinID = UUID()
                 PinWindowManager.shared.pin(
                     image: prepared.image,
                     pngData: prepared.pngData,
                     backingScale: snapshot.backingScaleFactor,
                     anchorRect: anchorRectAppKit,
+                    id: pinID,
                     onReannotate: { [weak self] in
                         self?.reopenForAnnotation(session: session)
                     },
@@ -565,11 +840,28 @@ final class CaptureCoordinator {
                         )
                     },
                     onClosed: { [weak self] in
+                        self?.removePinPersistence(id: pinID)
                         if self?.lastEditableSession !== session {
                             session.discard()
                         }
                     }
                 )
+                if self.preferences.persistPins,
+                   let fileName = PinPersistenceStore.shared.saveImage(prepared.pngData, id: pinID) {
+                    let displayID = (NSScreen.screens.first { $0.frame.contains(anchorRectAppKit) }
+                        .flatMap { $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber })
+                        .map { CGDirectDisplayID($0.uint32Value) } ?? snapshot.id
+                    PinPersistenceStore.shared.upsert(PinnedSnapshot(
+                        id: pinID,
+                        imageFileName: fileName,
+                        originX: Double(anchorRectAppKit.origin.x),
+                        originY: Double(anchorRectAppKit.origin.y),
+                        width: Double(anchorRectAppKit.width),
+                        height: Double(anchorRectAppKit.height),
+                        zoom: 1, opacity: 1, ignoresMouseEvents: false,
+                        displayID: displayID
+                    ))
+                }
             } catch {
                 AppLogger.export.error("贴图置顶失败：\(error.localizedDescription, privacy: .public)")
                 HUDToastPresenter.shared.show(
@@ -653,6 +945,17 @@ final class CaptureCoordinator {
                     fileNameTemplate: fileNameTemplate,
                     outputColorSpace: outputColorSpace
                 )
+
+                // 截图历史：每次导出成功后落盘一条，失败不影响主流程（FR-012）
+                if longCapture == nil {
+                    self.historyStore.add(
+                        pngData: outcome.pngData,
+                        pixelSize: outcome.pixelSize,
+                        displayID: snapshot.id,
+                        isLongCapture: false,
+                        limit: self.preferences.historyLimit
+                    )
+                }
 
                 if playSound {
                     NSSound(named: NSSound.Name("Pop"))?.play()

@@ -63,6 +63,7 @@ final class EditorState {
     var onRedo: (() -> Void)?
     var onPin: (() -> Void)?
     var onSave: (() -> Void)?
+    var onSaveAs: (() -> Void)?
     var onCancel: (() -> Void)?
     var onConfirm: (() -> Void)?
     var onLongCapture: (() -> Void)?
@@ -234,6 +235,7 @@ final class EditorState {
         onRedo = nil
         onPin = nil
         onSave = nil
+        onSaveAs = nil
         onCancel = nil
         onConfirm = nil
         onLongCapture = nil

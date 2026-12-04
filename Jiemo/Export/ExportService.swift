@@ -290,6 +290,73 @@ enum ExportService {
         return data as Data
     }
 
+    /// 按指定格式编码（FR-009 / FR-011）
+    ///
+    /// 输入是已合成的成品 CGImage，与屏幕预览共用同一份图像，保证内容与标注一致。
+    static func encode(
+        image: CGImage,
+        format: ExportFormat,
+        quality: Double,
+        backingScale: CGFloat
+    ) throws -> Data {
+        if format == .png {
+            return try encodePNG(from: image, backingScale: backingScale)
+        }
+
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            data,
+            format.utType.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw ExportError.pngEncodingFailed
+        }
+
+        let dpi = Double(72.0 * max(backingScale, 1.0))
+        var properties: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi
+        ]
+        if format.supportsQuality {
+            properties[kCGImageDestinationLossyCompressionQuality] = ExportFormat.clampQuality(quality)
+        }
+
+        // JPEG / TIFF 不支持透明，先合成到白底，避免透明区域变黑块
+        let encodedImage: CGImage
+        if !format.supportsAlpha, image.alphaInfo != .none {
+            let width = image.width
+            let height = image.height
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                throw ExportError.contextCreationFailed
+            }
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            guard let flattened = ctx.makeImage() else {
+                throw ExportError.contextCreationFailed
+            }
+            encodedImage = flattened
+        } else {
+            encodedImage = image
+        }
+
+        CGImageDestinationAddImage(destination, encodedImage, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            throw ExportError.pngEncodingFailed
+        }
+        return data as Data
+    }
+
     /// 将无损 PNG 极速写入系统剪贴板（取消昂贵阻塞的同步 TIFF 转换，主线程耗时 < 2ms）
     @MainActor
     static func copyToPasteboard(image: CGImage, pngData: Data, backingScale: CGFloat) {

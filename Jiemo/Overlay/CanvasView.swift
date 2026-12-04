@@ -28,6 +28,7 @@ final class CanvasView: NSView {
     /// 显式复制（⌘C）：即使偏好设为「仅保存到文件」，按 ⌘C 仍应复制到剪贴板
     var onCopyExport: ((AnnotationDocument) -> Void)?
     var onSaveExport: ((AnnotationDocument) -> Void)?
+    var onSaveAsExport: ((AnnotationDocument) -> Void)?
     var onPinExport: ((AnnotationDocument) -> Void)?
     /// 长截图回调：设置后工具条才出现长截图按钮
     var onLongCaptureExport: ((AnnotationDocument) -> Void)? {
@@ -94,6 +95,8 @@ final class CanvasView: NSView {
     private var isPointerInside: Bool = false
     private var isSpaceKeyPressed: Bool = false
     private var isCommandKeyPressed: Bool = false
+    /// 元素级捕获：当前鼠标命中的界面元素（空闲态、未按住 ⌘ 时有效）
+    private var hoveredElement: ElementCandidate?
     /// 文档模式按住空格拖动手型平移的起点（窗口坐标与 clipView 初始偏移）
     private var documentPanStart: (mouseInWindow: CGPoint, clipOrigin: CGPoint)?
     private var trackingAreaRef: NSTrackingArea?
@@ -404,6 +407,7 @@ final class CanvasView: NSView {
         editorState.onRedo = { [weak self] in self?.performRedo() }
         editorState.onPin = { [weak self] in self?.triggerPin() }
         editorState.onSave = { [weak self] in self?.triggerSave() }
+        editorState.onSaveAs = { [weak self] in self?.triggerSaveAs() }
         editorState.onCancel = { [weak self] in self?.onCancelAll?() }
         editorState.onConfirm = { [weak self] in self?.triggerConfirm() }
         editorState.onLongCapture = { [weak self] in self?.triggerLongCapture() }
@@ -461,6 +465,7 @@ final class CanvasView: NSView {
         onConfirmExport = nil
         onCopyExport = nil
         onSaveExport = nil
+        onSaveAsExport = nil
         onPinExport = nil
         onLongCaptureExport = nil
         onCancelAll = nil
@@ -536,6 +541,7 @@ final class CanvasView: NSView {
         if stateMachine.phase == .idle {
             let activeWindows = isCommandKeyPressed ? [] : snapshot.windows
             stateMachine.updateHover(at: point, windows: activeWindows)
+            updateHoveredElement(at: point)
             updateMagnifier(at: point, visible: isMagnifierEnabled)
             CursorFactory.precisionCrosshair.set()
 
@@ -543,9 +549,27 @@ final class CanvasView: NSView {
             syncOverlayLayers()
             return
         }
+        hoveredElement = nil
 
         updateMagnifier(at: point, visible: false)
         updateCursorForCurrentPoint()
+    }
+
+    /// 查询鼠标下的界面元素；元素级捕获关闭、按住 ⌘ 或权限不足时静默回退
+    private func updateHoveredElement(at point: CGPoint) {
+        guard preferences.enableElementSnap, !isCommandKeyPressed, !isDocumentMode else {
+            hoveredElement = nil
+            return
+        }
+        let global = CGPoint(
+            x: point.x + snapshot.screenFrameAppKit.minX,
+            y: snapshot.screenFrameAppKit.maxY - point.y
+        )
+        hoveredElement = ElementSnapper.candidate(
+            at: global,
+            in: snapshot.screenFrameAppKit,
+            backingScale: snapshot.backingScaleFactor
+        )
     }
 
     /// 滚轮 / 触控板双指滚动实时微调当前工具的粗细、字号或打码强度（对标 Shottr / Snipaste 手感）
@@ -798,8 +822,13 @@ final class CanvasView: NSView {
             return
 
         case .drawing(let kind, let start, var draft):
-            updateDraft(&draft, kind: kind, start: start, current: pointInSelection, shiftPressed: shiftPressed)
-            annotationInteraction = .drawing(kind: kind, startInSelection: start, draft: draft)
+            if kind == .eraser {
+                // 橡皮擦拖动连续擦除；同一标注多次命中由合并键折叠为一步撤销
+                eraseAnnotation(at: pointInSelection)
+            } else {
+                updateDraft(&draft, kind: kind, start: start, current: pointInSelection, shiftPressed: shiftPressed)
+                annotationInteraction = .drawing(kind: kind, startInSelection: start, draft: draft)
+            }
             invalidateCanvas()
 
         case .moving(_, let initial, let start):
@@ -857,7 +886,8 @@ final class CanvasView: NSView {
             stateMachine.endDrag(
                 at: point,
                 windows: snapshot.windows,
-                ignoreWindowSnap: flags.contains(.command)
+                ignoreWindowSnap: flags.contains(.command),
+                elementSnapRect: wasCreating ? hoveredElement?.frame : nil
             )
             isSpaceKeyPressed = false
             if let sel = stateMachine.selection {
@@ -978,6 +1008,17 @@ final class CanvasView: NSView {
     // MARK: - 标注绘制与内联文字
 
     private func beginDrawingAnnotation(tool: AnnotationKind, at pointInSelection: CGPoint) {
+        // 橡皮擦：按下即删除命中标注，并进入 drawing 交互以便拖动连续擦除
+        if tool == .eraser {
+            let draft = Annotation(
+                kind: .eraser,
+                frame: CGRect(origin: pointInSelection, size: .zero),
+                style: style
+            )
+            annotationInteraction = .drawing(kind: .eraser, startInSelection: pointInSelection, draft: draft)
+            eraseAnnotation(at: pointInSelection)
+            return
+        }
         selectAnnotation(nil)
         let style = editorState.style
 
@@ -1004,14 +1045,14 @@ final class CanvasView: NSView {
             syncUndoRedoState()
             invalidateCanvas()
 
-        case .arrow:
+        case .arrow, .line:
             let draft = Annotation(
-                kind: .arrow,
+                kind: tool,
                 frame: CGRect(origin: pointInSelection, size: .zero),
                 points: [pointInSelection, pointInSelection],
                 style: style
             )
-            annotationInteraction = .drawing(kind: .arrow, startInSelection: pointInSelection, draft: draft)
+            annotationInteraction = .drawing(kind: tool, startInSelection: pointInSelection, draft: draft)
 
         case .pen, .highlight:
             let draft = Annotation(
@@ -1044,7 +1085,7 @@ final class CanvasView: NSView {
             let lockSquare = shiftPressed && (kind == .rect || kind == .ellipse)
             draft.frame = GeometryHelpers.makeRect(from: start, to: current, lockSquare: lockSquare)
 
-        case .arrow:
+        case .arrow, .line:
             let endPoint = shiftPressed
                 ? GeometryHelpers.snapEndpointTo45Degrees(from: start, to: current)
                 : current
@@ -1074,7 +1115,7 @@ final class CanvasView: NSView {
             }
             draft.frame = GeometryHelpers.boundingBox(of: draft.points)
 
-        case .text, .counter:
+        case .text, .counter, .eraser:
             break
         }
     }
@@ -1083,14 +1124,31 @@ final class CanvasView: NSView {
         switch kind {
         case .rect, .ellipse, .mosaic, .spotlight:
             return draft.frame.width >= 4 && draft.frame.height >= 4
-        case .arrow:
+        case .arrow, .line:
             guard draft.points.count >= 2 else { return false }
             return GeometryHelpers.distance(draft.points[0], draft.points[1]) >= 8
         case .pen, .highlight:
             return draft.points.count >= 2
         case .text, .counter:
             return true
+        case .eraser:
+            return false
         }
+    }
+
+    /// 橡皮擦：删除命中的标注并写入撤销栈（整条标注为粒度，data-model.md）
+    private func eraseAnnotation(at pointInSelection: CGPoint) {
+        guard let hitID = AnnotationHitTester.hitTest(
+            at: pointInSelection,
+            in: undoStack.current.items
+        ) else { return }
+        var doc = undoStack.current
+        doc.items.removeAll { $0.id == hitID }
+        undoStack.record(doc, coalescingKey: "eraser-\(hitID.uuidString)")
+        if selectedAnnotationID == hitID { selectedAnnotationID = nil }
+        syncUndoRedoState()
+        refreshToolbarVisibilityAndPosition()
+        invalidateCanvas()
     }
 
     private func beginNewTextEditor(at pointInSelection: CGPoint) {
@@ -1482,6 +1540,8 @@ final class CanvasView: NSView {
                     at: lastPointerTopLeft,
                     windows: isCommandKeyPressed ? [] : snapshot.windows
                 )
+                // 按住 ⌘ 临时关闭元素吸附，松手恢复（FR-003）
+                updateHoveredElement(at: lastPointerTopLeft)
                 syncOverlayLayers()
             }
         }
@@ -1859,6 +1919,17 @@ final class CanvasView: NSView {
         onSaveExport?(finalDoc)
     }
 
+    /// 另存为：弹出面板一次指定路径与格式，不修改全局默认设置
+    private func triggerSaveAs() {
+        commitActiveTextEditorIfNeeded()
+        guard let selection = stateMachine.selection else { return }
+        var finalDoc = undoStack.current
+        finalDoc.selection = selection
+        finalDoc.beautify = editorState.beautify
+        stateMachine.beginExporting()
+        onSaveAsExport?(finalDoc)
+    }
+
     private func triggerPin() {
         commitActiveTextEditorIfNeeded()
         guard let selection = stateMachine.selection else { return }
@@ -2148,6 +2219,18 @@ final class CanvasView: NSView {
         syncBackdrop()
     }
 
+    /// 元素级捕获：按下鼠标但还没拖动时，直接把元素边界作为待选区
+    private var pendingElementSnapRect: CGRect? {
+        guard stateMachine.phase == .selecting,
+              case .creating(let anchor) = stateMachine.dragMode,
+              !isCommandKeyPressed,
+              let element = hoveredElement,
+              GeometryHelpers.distance(anchor, lastPointerTopLeft) < SelectionStateMachine.clickDragThreshold
+        else { return nil }
+        let rect = GeometryHelpers.clipRect(element.frame, to: bounds)
+        return rect.width >= 1 && rect.height >= 1 ? rect : nil
+    }
+
     /// 在窗口上按下鼠标、但还没拖出距离时，预览“松手将吸附选中的窗口”
     ///
     /// 以前按下瞬间整屏压暗、松手才挖出窗口，画面会闪一下；现在按下即挖出窗口，
@@ -2216,7 +2299,16 @@ final class CanvasView: NSView {
 
     private func syncBackdrop() {
         guard let backdrop else { return }
-        if let snap = pendingWindowSnapRect {
+        // 元素级捕获高亮与窗口吸附互斥：元素优先
+        if stateMachine.phase == .idle, let element = hoveredElement {
+            backdrop.updateElementHighlight(element.frame)
+        } else {
+            backdrop.updateElementHighlight(nil)
+        }
+        if let snap = pendingElementSnapRect {
+            backdrop.update(cutout: snap, dimmed: true, hover: nil)
+            backdrop.updateBeautify(selection: nil, config: editorState.beautify)
+        } else if let snap = pendingWindowSnapRect {
             backdrop.update(cutout: snap, dimmed: true, hover: nil)
             backdrop.updateBeautify(selection: nil, config: editorState.beautify)
         } else if let selection = stateMachine.selection, selection.width >= 1, selection.height >= 1 {

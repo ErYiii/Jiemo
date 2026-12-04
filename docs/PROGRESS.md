@@ -8,6 +8,7 @@
 
 | 功能 | 状态 | 设计文档 | 备注 |
 | --- | --- | --- | --- |
+| 易用性与捕获增强（spec 001） | ✅ 代码实现完成 | [specs/001](../specs/001-usability-and-capture-enhancements/spec.md) | 待 Xcode 编译与真机验收 |
 | 滚动长截图 | ✅ P0、P1、P2 | [SCROLL_CAPTURE.md](SCROLL_CAPTURE.md) | 剩手动验收清单与 README 演示图 |
 | 文字识别（OCR） | 📋 | — | 基于系统 Vision 框架，离线完成 |
 | 敏感信息自动打码 | 📋 | — | 手机号、邮箱、IP、Token；依赖 OCR |

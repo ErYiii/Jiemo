@@ -51,6 +51,7 @@ final class OverlayController {
         onConfirm: @escaping (CaptureSnapshot, AnnotationDocument) -> Void,
         onCopy: ((CaptureSnapshot, AnnotationDocument) -> Void)? = nil,
         onSave: @escaping (CaptureSnapshot, AnnotationDocument) -> Void,
+        onSaveAs: ((CaptureSnapshot, AnnotationDocument) -> Void)? = nil,
         onPin: @escaping (CaptureSnapshot, AnnotationDocument) -> Void,
         launchesScrollCapture: Bool = false,
         onLongCapture: ((CaptureSnapshot, AnnotationDocument) -> Void)? = nil,
@@ -140,6 +141,13 @@ final class OverlayController {
             canvas.onSaveExport = { [weak self] document in
                 self?.dismissAll()
                 onSave(snapshot, document)
+            }
+
+            if let onSaveAs {
+                canvas.onSaveAsExport = { [weak self] document in
+                    self?.dismissAll()
+                    onSaveAs(snapshot, document)
+                }
             }
 
             canvas.onPinExport = { [weak self] document in

@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import KeyboardShortcuts
 import SwiftUI
 
@@ -11,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var captureCoordinator: CaptureCoordinator?
     private var settingsWindow: NSWindow?
     private var permissionWindow: NSWindow?
+    private var historyWindow: NSWindow?
     private var defaultCenterObservers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
     private var permissionWindowCloseObserver: NSObjectProtocol?
@@ -53,6 +55,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMenuBar(coordinator: coordinator)
         registerGlobalShortcuts(coordinator: coordinator)
         observeDisplayChanges(coordinator: coordinator)
+
+        // 本地数据维护：历史失效记录清理 + 贴图跨重启恢复
+        if preferences.persistPins {
+            restorePinnedSnapshots()
+        }
 
         // 后台预热 ScreenCaptureKit 元数据，降低首次按快捷键延迟
         Task {
@@ -142,6 +149,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.hasLastEditableSession = { [weak coordinator] in
             coordinator?.hasLastEditableSession ?? false
         }
+        controller.onCaptureAndPin = { [weak coordinator] in
+            coordinator?.startRegionCapture(pinAfterSelection: true)
+        }
+        controller.onDelayedCapture = { [weak coordinator] in
+            coordinator?.startDelayedCapture()
+        }
+        controller.onPinClipboardImage = { [weak coordinator] in
+            coordinator?.pinClipboardImage()
+        }
+        controller.onOpenHistory = { [weak self] in
+            self?.showHistoryWindow()
+        }
         controller.onOpenPermissionGuide = { [weak self] in
             self?.showPermissionGuideWindow()
         }
@@ -183,6 +202,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AppLogger.app.info("全局快捷键触发：长截图")
             coordinator?.startScrollCapture()
         }
+
+        KeyboardShortcuts.onKeyDown(for: .captureAndPin) { [weak coordinator] in
+            AppLogger.app.info("全局快捷键触发：截图并钉图")
+            coordinator?.startRegionCapture(pinAfterSelection: true)
+        }
+
+        KeyboardShortcuts.onKeyDown(for: .pinLastCapture) { [weak coordinator] in
+            AppLogger.app.info("全局快捷键触发：贴图上次截图")
+            coordinator?.pinLastCapture()
+        }
+
+        KeyboardShortcuts.onKeyDown(for: .delayedCapture) { [weak coordinator] in
+            AppLogger.app.info("全局快捷键触发：延时截图")
+            coordinator?.startDelayedCapture()
+        }
     }
 
     private func observeDisplayChanges(coordinator: CaptureCoordinator) {
@@ -193,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak coordinator] _ in
             AppLogger.capture.info("检测到显示器参数变化，刷新截屏缓存")
             MainActor.assumeIsolated {
+                DelayedCaptureService.shared.cancel()
                 coordinator?.cancelActiveSession(reason: "显示器配置变化")
             }
             Task {
@@ -211,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ] {
             let token = workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak coordinator] _ in
                 MainActor.assumeIsolated {
+                    DelayedCaptureService.shared.cancel()
                     coordinator?.cancelActiveSession(reason: "系统睡眠或锁屏")
                 }
             }
@@ -231,7 +267,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceObservers.append(wakeObserver)
     }
 
-    // MARK: - 独立窗口管理（设置页与权限引导）
+    // MARK: - 本地数据恢复
+
+    /// 启动时恢复上次退出前的贴图（FR-015）
+    private func restorePinnedSnapshots() {
+        let store = PinPersistenceStore.shared
+        for snapshot in store.validSnapshots() {
+            guard let data = try? Data(contentsOf: store.imageURL(for: snapshot)),
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                store.remove(id: snapshot.id)
+                continue
+            }
+            let panel = PinnedScreenshotWindow(
+                id: snapshot.id,
+                image: image,
+                pngData: data,
+                backingScale: 2.0,
+                initialOrigin: snapshot.origin,
+                anchorRect: nil,
+                onReannotate: { [weak self] in
+                    self?.captureCoordinator?.pinLastCapture()
+                },
+                onSave: { [weak self] _, saveData, completion in
+                    guard let self else { completion(nil); return }
+                    let url = self.preferences.saveDirectoryURL.appendingPathComponent(
+                        ExportService.makeFileName(
+                            template: self.preferences.fileNameTemplate,
+                            pixelSize: CGSize(width: image.width, height: image.height)
+                        )
+                    )
+                    do {
+                        try saveData.write(to: url, options: .atomic)
+                        completion(url)
+                    } catch {
+                        completion(nil)
+                    }
+                },
+                onClose: {},
+                onCloseAll: {},
+                onClosed: { [weak self] in
+                    self?.captureCoordinator?.removePinPersistence(id: snapshot.id)
+                }
+            )
+            // 恢复到退出前的精确尺寸与位置（init 的默认 72% 适配只用于新贴图）
+            panel.setFrame(NSRect(origin: snapshot.origin, size: snapshot.size), display: false)
+            panel.alphaValue = CGFloat(snapshot.opacity)
+            panel.ignoresMouseEvents = snapshot.ignoresMouseEvents
+            panel.orderFrontRegardless()
+            // 通过 PinWindowManager 统一托管，保证「关闭全部贴图」能覆盖恢复出来的窗口
+            PinWindowManager.shared.adopt(panel)
+        }
+    }
+
+    // MARK: - 独立窗口管理（设置页、历史与权限引导）
+
+    /// 打开截图历史面板
+    func showHistoryWindow() {
+        if let existing = historyWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard let coordinator = captureCoordinator else { return }
+        let store = CaptureHistoryStore.shared
+        let view = HistoryWindow(
+            store: store,
+            onAnnotate: { coordinator.annotateHistoryEntry($0) },
+            onPin: { coordinator.pinHistoryEntry($0) },
+            onCopy: { coordinator.copyHistoryEntry($0) },
+            onSave: { coordinator.saveHistoryEntry($0) }
+        )
+        let hosting = NSHostingController(rootView: view)
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "截图历史"
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.isReleasedWhenClosed = false
+        centerOnActiveScreen(window)
+        historyWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
 
     func showSettingsWindow() {
         preferences.refreshLaunchAtLogin()

@@ -216,7 +216,12 @@ struct SelectionStateMachine: Equatable, Sendable {
     /// 结束当前拖拽交互
     ///
     /// 若在 `creating` 阶段拖动距离极小（视为单击），且悬停有吸附窗口且未禁用吸附，则自动选中该窗口！
-    mutating func endDrag(at point: CGPoint, windows: [WindowInfo], ignoreWindowSnap: Bool = false) {
+    mutating func endDrag(
+        at point: CGPoint,
+        windows: [WindowInfo],
+        ignoreWindowSnap: Bool = false,
+        elementSnapRect: CGRect? = nil
+    ) {
         defer {
             dragMode = .none
             lastSpacePanPoint = nil
@@ -230,9 +235,13 @@ struct SelectionStateMachine: Equatable, Sendable {
         case .creating(let anchor):
             let dragDist = GeometryHelpers.distance(anchor, point)
             if !hasExceededClickThreshold && dragDist < Self.clickDragThreshold {
-                // 单击：吸附当前悬停窗口（或直接根据点击点匹配窗口）
-                if !ignoreWindowSnap,
-                   let window = hoveredWindow ?? windows.first(where: { $0.localFrameTopLeft.contains(point) }) {
+                // 单击：元素级捕获优先，其次窗口吸附，最后回退自由框选
+                if !ignoreWindowSnap, let elementRect = elementSnapRect {
+                    selection = GeometryHelpers.clipRect(Self.snapped(elementRect), to: screenBounds)
+                    phase = .selected
+                    hoveredWindow = nil
+                } else if !ignoreWindowSnap,
+                          let window = hoveredWindow ?? windows.first(where: { $0.localFrameTopLeft.contains(point) }) {
                     selection = GeometryHelpers.clipRect(Self.snapped(window.localFrameTopLeft), to: screenBounds)
                     phase = .selected
                     hoveredWindow = nil

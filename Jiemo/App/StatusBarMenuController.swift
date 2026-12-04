@@ -14,6 +14,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     var isScrollCapturing: (() -> Bool)?
     var onAnnotateLastCapture: (() -> Void)?
     var onPinLastCapture: (() -> Void)?
+    var onPinClipboardImage: (() -> Void)?
+    var onCaptureAndPin: (() -> Void)?
+    var onDelayedCapture: (() -> Void)?
+    var onOpenHistory: (() -> Void)?
     var hasLastEditableSession: (() -> Bool)?
     var onOpenPermissionGuide: (() -> Void)?
     var onOpenSettings: (() -> Void)?
@@ -105,6 +109,20 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             action: #selector(handleCaptureScrolling),
             shortcut: .captureScrolling
         ))
+        menu.addItem(makeItem(
+            "截图并钉图",
+            symbol: "pin.circle",
+            action: #selector(handleCaptureAndPin),
+            shortcut: .captureAndPin,
+            enabled: !scrolling
+        ))
+        menu.addItem(makeItem(
+            "延时截图",
+            symbol: "timer",
+            action: #selector(handleDelayedCapture),
+            shortcut: .delayedCapture,
+            enabled: !scrolling
+        ))
         if scrolling {
             menu.addItem(makeItem(
                 "取消长截图",
@@ -127,7 +145,18 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             "贴图上次截图",
             symbol: "pin",
             action: #selector(handlePinLastCapture),
+            shortcut: .pinLastCapture,
             enabled: canEditLast
+        ))
+        menu.addItem(makeItem(
+            "剪贴板贴图",
+            symbol: "paperclip",
+            action: #selector(handlePinClipboardImage)
+        ))
+        menu.addItem(makeItem(
+            "截图历史…",
+            symbol: "clock.arrow.circlepath",
+            action: #selector(handleOpenHistory)
         ))
         if PinWindowManager.shared.activeCount > 0 {
             menu.addItem(makeItem(
@@ -225,8 +254,17 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         onPinLastCapture?()
     }
 
+    @objc private func handleCaptureAndPin() { onCaptureAndPin?() }
+
+    @objc private func handleDelayedCapture() { onDelayedCapture?() }
+
+    @objc private func handlePinClipboardImage() { onPinClipboardImage?() }
+
+    @objc private func handleOpenHistory() { onOpenHistory?() }
+
     @objc private func handleCloseAllPins() {
         PinWindowManager.shared.closeAll()
+        PinPersistenceStore.shared.clearAll()
     }
 
     @objc private func handleToggleQuickCopy() {

@@ -12,6 +12,11 @@ final class PinWindowManager {
 
     var activeCount: Int { windows.count }
 
+    /// 接管一个已构造好的贴图窗口（用于跨重启恢复）
+    func adopt(_ window: PinnedScreenshotWindow) {
+        windows[window.pinID] = window
+    }
+
     /// 创建并展示一张置顶贴图窗口
     func pin(
         image: CGImage,
@@ -19,11 +24,12 @@ final class PinWindowManager {
         backingScale: CGFloat,
         initialOrigin: CGPoint? = nil,
         anchorRect: CGRect? = nil,
+        id: UUID? = nil,
         onReannotate: (() -> Void)? = nil,
         onSave: @escaping (CGImage, Data, @escaping @MainActor (URL?) -> Void) -> Void,
         onClosed: (() -> Void)? = nil
     ) {
-        let id = UUID()
+        let id = id ?? UUID()
         let window = PinnedScreenshotWindow(
             id: id,
             image: image,
@@ -523,6 +529,11 @@ final class PinnedScreenshotWindow: NSPanel {
             contentOpacity = 1.0
             alphaValue = 1.0
             pinView?.showHint("透明度 100%")
+        case .toggleMousePassThrough:
+            // 穿透后自身不再接收事件，逃生通道是菜单栏「关闭全部贴图」
+            ignoresMouseEvents.toggle()
+            pinView?.showHint(ignoresMouseEvents ? "鼠标穿透已开启" : "鼠标穿透已关闭")
+            AppLogger.overlay.info("贴图鼠标穿透：\(self.ignoresMouseEvents, privacy: .public)")
         case .close:
             onCloseCallback?()
         case .closeAll:
@@ -557,6 +568,14 @@ final class PinnedScreenshotWindow: NSPanel {
         resetAlphaItem.target = self
         menu.addItem(resetAlphaItem)
 
+        let passThroughItem = NSMenuItem(
+            title: ignoresMouseEvents ? "关闭鼠标穿透" : "开启鼠标穿透",
+            action: #selector(menuToggleMousePassThrough),
+            keyEquivalent: ""
+        )
+        passThroughItem.target = self
+        menu.addItem(passThroughItem)
+
         menu.addItem(.separator())
 
         let closeItem = NSMenuItem(title: "关闭贴图（Esc）", action: #selector(menuClose), keyEquivalent: "")
@@ -576,6 +595,7 @@ final class PinnedScreenshotWindow: NSPanel {
     @objc private func menuSave() { performPinAction(.save) }
     @objc private func menuResetZoom() { performPinAction(.resetZoom) }
     @objc private func menuResetOpacity() { performPinAction(.resetOpacity) }
+    @objc private func menuToggleMousePassThrough() { performPinAction(.toggleMousePassThrough) }
     @objc private func menuClose() { performPinAction(.close) }
     @objc private func menuCloseAll() { performPinAction(.closeAll) }
 }
@@ -586,6 +606,7 @@ private enum PinOverlayAction {
     case save
     case resetZoom
     case resetOpacity
+    case toggleMousePassThrough
     case close
     case closeAll
 }

@@ -145,8 +145,38 @@ enum ExportColorProfile: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// 上次截图区域的持久化快照，用于“重截上次区域”
-struct LastCaptureRegion: Codable, Equatable, Sendable {
+    /// 是否启用元素级捕获（AXUIElement 命中界面元素；失败时自动回退）
+    var enableElementSnap: Bool {
+        didSet { defaults.set(enableElementSnap, forKey: Keys.enableElementSnap) }
+    }
+
+    /// 截图历史保留条数（1...500，默认 50）
+    var historyLimit: Int {
+        didSet { defaults.set(historyLimit, forKey: Keys.historyLimit) }
+    }
+
+    /// 默认保存/另存为的图片格式
+    var exportFormat: ExportFormat {
+        didSet { defaults.set(exportFormat.rawValue, forKey: Keys.exportFormat) }
+    }
+
+    /// 有损格式的质量档位（0.5...1.0）
+    var exportQuality: Double {
+        didSet { defaults.set(exportQuality, forKey: Keys.exportQuality) }
+    }
+
+    /// 延时截图的倒计时秒数（3 / 5 / 10）
+    var delayedCaptureDuration: TimeInterval {
+        didSet { defaults.set(delayedCaptureDuration, forKey: Keys.delayedCaptureDuration) }
+    }
+
+    /// 是否跨应用重启恢复贴图
+    var persistPins: Bool {
+        didSet { defaults.set(persistPins, forKey: Keys.persistPins) }
+    }
+
+    /// 上次截图区域的持久化快照，用于“重截上次区域”
+    struct LastCaptureRegion: Codable, Equatable, Sendable {
     let displayID: UInt32
     let x: Double
     let y: Double
@@ -205,6 +235,13 @@ final class PreferencesStore {
         static let defaultBeautifyPadding = "jiemo.defaultBeautifyPadding"
         static let lastCaptureRegion = "jiemo.lastCaptureRegion"
         static let exportColorProfile = "jiemo.exportColorProfile"
+        // 易用性与捕获增强（spec 001）
+        static let enableElementSnap = "jiemo.enableElementSnap"
+        static let historyLimit = "jiemo.historyLimit"
+        static let exportFormat = "jiemo.exportFormat"
+        static let exportQuality = "jiemo.exportQuality"
+        static let delayedCaptureDuration = "jiemo.delayedCaptureDuration"
+        static let persistPins = "jiemo.persistPins"
     }
 
     private let defaults: UserDefaults
@@ -404,9 +441,21 @@ final class PreferencesStore {
         } else {
             self.appearanceMode = .system
         }
-        // 默认不常驻大块头放大镜（对标 Shottr 极简纯净视野与 120fps 零绘字开销；随时可按 L 呼出）
-        self.showMagnifier = defaults.object(forKey: Keys.showMagnifier) as? Bool ?? false
-        self.showCrosshairGuides = defaults.object(forKey: Keys.showCrosshairGuides) as? Bool ?? true
+        // 易用性增强：放大镜默认开启，让取色能力首次截图即可被发现；用户可关闭并持久化
+        self.showMagnifier = defaults.object(forKey: Keys.showMagnifier) as? Bool ?? true
+        // 默认关闭横贯全屏的十字参考线；保留跟随鼠标的小十字光标（spec 001 US1）
+        self.showCrosshairGuides = defaults.object(forKey: Keys.showCrosshairGuides) as? Bool ?? false
+        self.enableElementSnap = defaults.object(forKey: Keys.enableElementSnap) as? Bool ?? true
+        let storedLimit = defaults.integer(forKey: Keys.historyLimit)
+        self.historyLimit = storedLimit > 0 ? storedLimit : CaptureHistoryStore.defaultLimit
+        self.exportFormat = defaults.string(forKey: Keys.exportFormat)
+            .flatMap(ExportFormat.init(rawValue:)) ?? .png
+        let storedQuality = defaults.object(forKey: Keys.exportQuality) as? Double ?? 0.9
+        self.exportQuality = ExportFormat.clampQuality(storedQuality)
+        let storedDuration = defaults.double(forKey: Keys.delayedCaptureDuration)
+        self.delayedCaptureDuration = DelayedCaptureService.availableDurations.contains(storedDuration)
+            ? storedDuration : 3
+        self.persistPins = defaults.object(forKey: Keys.persistPins) as? Bool ?? true
         self.showToastFeedback = defaults.object(forKey: Keys.showToastFeedback) as? Bool ?? true
         self.playCaptureSound = defaults.object(forKey: Keys.playCaptureSound) as? Bool ?? false
         self.defaultColorHex = defaults.string(forKey: Keys.defaultColorHex) ?? "#FF3B30"

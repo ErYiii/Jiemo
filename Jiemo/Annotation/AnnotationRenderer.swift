@@ -70,13 +70,15 @@ enum AnnotationRenderer {
                 drawEllipse(item, in: ctx)
             case .arrow:
                 drawArrow(item, in: ctx)
+            case .line:
+                drawLine(item, in: ctx)
             case .pen:
                 drawPen(item, in: ctx)
             case .text:
                 drawText(item, in: ctx)
             case .counter:
                 drawCounter(item, in: ctx)
-            case .mosaic, .spotlight, .highlight:
+            case .mosaic, .spotlight, .highlight, .eraser:
                 break
             }
         }
@@ -91,7 +93,7 @@ enum AnnotationRenderer {
         switch item.kind {
         case .highlight:
             margin = max(16.0, item.style.lineWidth * 4.5) + 4
-        case .arrow:
+        case .arrow, .line:
             margin = max(20.0, item.style.lineWidth * 5.0)
         case .text:
             margin = 20.0
@@ -289,6 +291,23 @@ enum AnnotationRenderer {
     }
 
     /// 专业锥形现代矢量箭头：尾细头粗的流畅箭身 + 优雅微凹燕尾箭翼
+    /// 直线：无箭头的两点线段，颜色与线宽沿用当前样式（FR-020）
+    private static func drawLine(_ item: Annotation, in ctx: CGContext) {
+        guard item.points.count >= 2 else { return }
+        let start = item.points[0]
+        let end = item.points[1]
+        ctx.saveGState()
+        ctx.setStrokeColor(item.style.color.nsColor.cgColor)
+        ctx.setLineWidth(item.style.lineWidth)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        ctx.beginPath()
+        ctx.move(to: start)
+        ctx.addLine(to: end)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
     private static func drawArrow(_ item: Annotation, in ctx: CGContext) {
         guard item.points.count >= 2 else { return }
         let start = item.points[0]

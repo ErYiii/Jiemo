@@ -80,13 +80,16 @@ enum AnnotationHitTester: Sendable {
             }
             return true
 
-        case .arrow:
+        case .arrow, .line:
             guard annotation.points.count >= 2 else { return false }
             let start = annotation.points[0]
             let end = annotation.points[1]
             let dist = GeometryHelpers.distanceFromPoint(point, toSegmentStart: start, end: end)
             let arrowTol = max(hitTol, annotation.style.lineWidth * 2.4)
             return dist <= arrowTol
+
+        case .eraser:
+            return false
 
         case .pen, .highlight:
             let pts = annotation.points

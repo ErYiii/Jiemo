@@ -611,8 +611,13 @@ final class CanvasView: NSView {
                 guard let self else { return }
                 self.isElementQueryInFlight = false
                 if self.stateMachine.phase == .idle {
-                    self.hoveredElement = candidate
-                    self.syncOverlayLayers()
+                    // 命中失败时保留上一次的高亮，不立刻清空。
+                    // AX 查询偶发超时或目标 App 短暂无响应很常见，
+                    // 一失败就清掉会让蓝框「闪一下就没了」，这正是用户抱怨的现象。
+                    if let candidate {
+                        self.hoveredElement = candidate
+                        self.syncOverlayLayers()
+                    }
                 } else {
                     self.hoveredElement = nil
                 }

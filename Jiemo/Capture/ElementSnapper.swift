@@ -21,7 +21,11 @@ struct ElementCandidate: Equatable, Sendable {
 enum ElementSnapper {
 
     /// AX 调用超时（秒）：无响应的 App 不应卡住覆盖层鼠标移动
-    static let messagingTimeout: Float = 0.1
+    ///
+    /// 查询已放到后台线程，超时不再影响交互，因此可以给得宽一些。
+    /// 0.1 秒对 Chrome 这类 AX 树巨大的应用偏紧——一旦超时，命中失败，
+    /// 高亮就会闪一下消失。实测一次完整命中 4~36ms，给 0.5 秒足够宽裕。
+    static let messagingTimeout: Float = 0.5
 
     /// 元素候选的最小边长：小于 1pt 的矩形没有框选意义
     static let minimumSide: CGFloat = 1.0

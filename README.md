@@ -7,7 +7,7 @@
 免费开源的 macOS 与 Windows 截图及标注工具。<br>
 冻结屏幕框选，在选区上直接标注，回车复制，不弹编辑窗口。
 
-[macOS 下载](https://github.com/r0eXpeR/jiemo/releases/latest) · [Windows 版](#windows-版) · [更新日志](CHANGELOG.md) · [隐私说明](PRIVACY.md) · [参与贡献](CONTRIBUTING.md)
+[macOS 下载](https://github.com/ErYiii/Jiemo/releases/latest) · [Windows 版](#windows-版) · [更新日志](CHANGELOG.md) · [隐私说明](PRIVACY.md) · [参与贡献](CONTRIBUTING.md)
 
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black?logo=apple)
 ![Universal](https://img.shields.io/badge/Apple%20芯片%20%2F%20Intel-Universal-555)
@@ -192,7 +192,7 @@
 
 需要 macOS 14 或更高版本，Apple 芯片和 Intel 均可。
 
-从 [Releases](https://github.com/r0eXpeR/jiemo/releases/latest) 下载 `Jiemo-x.y.z.dmg`，把截墨拖进「应用程序」文件夹。可以用附带的 `.sha256` 文件校验下载是否完整：
+从 [Releases](https://github.com/ErYiii/Jiemo/releases/latest) 下载 `Jiemo-x.y.z.dmg`，把截墨拖进「应用程序」文件夹。可以用附带的 `.sha256` 文件校验下载是否完整：
 
 ```bash
 shasum -a 256 -c Jiemo-x.y.z.dmg.sha256
@@ -345,7 +345,7 @@ dotnet build windows/Jiemo -c Release
 
 ```bash
 brew install xcodegen
-git clone https://github.com/r0eXpeR/jiemo.git && cd jiemo
+git clone https://github.com/ErYiii/Jiemo.git && cd Jiemo
 xcodegen generate
 ./scripts/build-app.sh        # 输出 Build/Jiemo.app
 ```

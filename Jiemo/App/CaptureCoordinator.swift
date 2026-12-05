@@ -335,6 +335,96 @@ final class CaptureCoordinator {
         )
     }
 
+    /// 剪贴板文字贴图：把规范化后的文字渲染成白底黑字位图并钉到屏幕（spec 002）
+    ///
+    /// 与 `pinClipboardImage()` 共用同一套持久化、保存与关闭回调，
+    /// 保证文字图具备普通贴图的全部交互能力（宪法 I / IV）。
+    private func pinClipboardText(_ text: String) {
+        // 最大高度取当前屏幕高度的 2 倍，避免极长文本生成无法拖动的巨图
+        let screenForLimit = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        let maxHeight = max((screenForLimit?.frame.height ?? 900) * 2, 600)
+
+        let layout: TextImageLayout
+        do {
+            layout = try ClipboardTextRenderer.layout(
+                for: text,
+                font: ClipboardTextRenderer.defaultFont(),
+                maxWidth: ClipboardTextRenderer.maxContentWidth,
+                padding: ClipboardTextRenderer.padding,
+                maxHeight: maxHeight
+            )
+        } catch {
+            HUDToastPresenter.shared.show(
+                icon: "exclamationmark.triangle.fill",
+                title: "文字太长了",
+                subtitle: "请复制短一些的文字再试"
+            )
+            return
+        }
+
+        guard let cgImage = ClipboardTextRenderer.render(layout: layout) else {
+            HUDToastPresenter.shared.show(
+                icon: "exclamationmark.triangle.fill",
+                title: "文字图生成失败",
+                subtitle: "请稍后重试"
+            )
+            return
+        }
+        let scale = ClipboardTextRenderer.backingScale
+        let id = UUID()
+        guard let pngData = try? ExportService.encodePNG(from: cgImage, backingScale: scale),
+              let fileName = PinPersistenceStore.shared.saveImage(pngData, id: id) else {
+            HUDToastPresenter.shared.show(
+                icon: "exclamationmark.triangle.fill",
+                title: "贴图失败",
+                subtitle: "无法保存图片数据"
+            )
+            return
+        }
+
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        let displayID = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+            .map { CGDirectDisplayID($0.uint32Value) } ?? 0
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+        let logicalW = CGFloat(cgImage.width) / scale
+        let logicalH = CGFloat(cgImage.height) / scale
+        let origin = CGPoint(
+            x: visible.midX - logicalW / 2,
+            y: visible.midY - logicalH / 2
+        )
+        let snapshot = PinnedSnapshot(
+            id: id,
+            imageFileName: fileName,
+            originX: Double(origin.x), originY: Double(origin.y),
+            width: Double(logicalW), height: Double(logicalH),
+            zoom: 1, opacity: 1, ignoresMouseEvents: false, displayID: displayID
+        )
+        PinWindowManager.shared.pin(
+            image: cgImage,
+            pngData: pngData,
+            backingScale: scale,
+            anchorRect: CGRect(origin: origin, size: snapshot.size),
+            id: id,
+            onReannotate: nil,
+            onSave: { [weak self] image, data, completion in
+                guard let self else { completion(nil); return }
+                Self.saveWithFeedbackAsync(
+                    pngData: data,
+                    directory: self.preferences.saveDirectoryURL,
+                    template: self.preferences.fileNameTemplate,
+                    pixelSize: CGSize(width: image.width, height: image.height),
+                    completion: completion
+                )
+            },
+            onClosed: { [weak self] in
+                self?.removePinPersistence(id: id)
+            }
+        )
+        if preferences.persistPins {
+            PinPersistenceStore.shared.upsert(snapshot)
+        }
+    }
+
     /// 剪贴板贴图：把剪贴板中的图片直接钉到屏幕（FR-017）
     func pinClipboardImage() {
         guard let image = NSPasteboard.general.readObjects(forClasses: [NSImage.self], options: nil)?.first as? NSImage else {
@@ -442,8 +532,16 @@ final class CaptureCoordinator {
     }
 
     /// 将最近一次截图直接贴图置顶到桌面
+    ///
+    /// 剪贴板有非空纯文字时，改为贴出一张白底黑字文字图（对标 Snipaste），
+    /// 其余情况保持原有「贴图上次截图」行为不变。
     func pinLastCapture() {
         guard scrollSession == nil else { return }
+        if let text = NSPasteboard.general.string(forType: .string),
+           let normalized = ClipboardTextRenderer.normalizedText(from: text) {
+            pinClipboardText(normalized)
+            return
+        }
         guard let session = lastEditableSession else {
             HUDToastPresenter.shared.show(
                 icon: "info.circle.fill",
@@ -1293,3 +1391,4 @@ final class CaptureCoordinator {
         }
     }
 }
+

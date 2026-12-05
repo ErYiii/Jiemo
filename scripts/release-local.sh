@@ -174,10 +174,10 @@ BG_FLAGS=()
 swift scripts/generate-dmg-background.swift "$DMG_WORK" ${BG_FLAGS[@]+"${BG_FLAGS[@]}"} >/dev/null
 
 "$VENV/bin/python3" -m dmgbuild \
-  -s "$APP" \
-  -d "app=$APP" \
-  -D volume_icon="$DMG_WORK/volume.icns" \
+  -s scripts/dmg-settings.py \
+  -D app="$APP" \
   -D background="$DMG_WORK/background.png" \
+  -D volume_icon="$APP/Contents/Resources/AppIcon.icns" \
   "$VOLUME_NAME" "$DMG" >/dev/null
 
 codesign --force $TIMESTAMP_FLAG -s "$IDENTITY" "$DMG"
@@ -190,8 +190,8 @@ SHA="$(cut -d' ' -f1 "$DMG.sha256")"
 SIZE="$(du -h "$DMG" | cut -f1 | xargs)"
 
 echo
-echo "✅ 发布包就绪"
-echo "   DMG    : $DMG（${SIZE}）"
+echo "发布包就绪"
+echo "   DMG    : $DMG ($SIZE)"
 echo "   SHA256 : $SHA"
 echo "   架构   : $ARCHS"
 echo "   签名   : $IDENTITY"

@@ -26,6 +26,18 @@ final class PinAnnotationEditor: NSObject, NSWindowDelegate {
     /// 已关窗：避免 teardown 与 windowWillClose 重复触发回调
     private var isTornDown = false
 
+    /// 图片下方为工具栏预留的高度
+    ///
+    /// 实测一级工具栏 fittingSize 高 68pt（含 14pt 上下 padding），
+    /// 额外留 12pt 给阴影与二级面板可能出现的高度波动。
+    private static let toolbarReserveHeight: CGFloat = 80
+
+    /// 工具栏完整显示所需的最小宽度（实测一级栏 651pt + 余量）
+    ///
+    /// 贴图比工具栏窄时窗口要扩到这个宽度，否则工具栏左右被裁；
+    /// 图片在更宽的窗口里水平居中。
+    private static let toolbarMinWidth: CGFloat = 664
+
     init(
         image: CGImage,
         backingScale: CGFloat,
@@ -42,25 +54,43 @@ final class PinAnnotationEditor: NSObject, NSWindowDelegate {
         // 以贴图当前位置为中心摆放：贴图放大/缩小时不会出现画布与窗口错位。
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(targetFrame) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? CGRect(origin: .zero, size: logicalSize)
+        // 工具栏独立占据图片下方一条，不压在图片内容上。
+        // 窗口向下扩展这段高度，图片仍在顶部保持原尺寸。
+        let toolbarHeight = Self.toolbarReserveHeight
         let editorSize = CGSize(
-            width: min(logicalSize.width, visible.width),
-            height: min(logicalSize.height, visible.height)
+            // 窗口至少容纳工具栏，避免工具栏左右被裁
+            width: min(max(logicalSize.width, Self.toolbarMinWidth), visible.width),
+            // 图片区扣掉工具栏高度，保证「图片 + 工具栏」整体不超出屏幕
+            height: max(1, min(logicalSize.height, visible.height - toolbarHeight))
         )
+        // 窗口比图片宽时，图片水平居中
+        let imageOriginX = max(0, (editorSize.width - logicalSize.width) / 2)
+        let imageOrigin = CGPoint(x: imageOriginX, y: 0)
+
         let center = CGPoint(x: targetFrame.midX, y: targetFrame.midY)
         var editorFrame = CGRect(
             x: center.x - editorSize.width / 2,
-            y: center.y - editorSize.height / 2,
+            // 向下扩展工具栏区：窗口顶边不动，底部多出一条
+            y: center.y - editorSize.height / 2 - toolbarHeight,
             width: editorSize.width,
-            height: editorSize.height
+            height: editorSize.height + toolbarHeight
         ).integral
         // 推回可见区域，避免工具栏落到屏幕外
         editorFrame.origin.x = min(max(editorFrame.origin.x, visible.minX), max(visible.minX, visible.maxX - editorFrame.width))
         editorFrame.origin.y = min(max(editorFrame.origin.y, visible.minY), max(visible.minY, visible.maxY - editorFrame.height))
 
-        // 以贴图自身为「冻结屏幕」：选区覆盖整张图，画布即图像区域
+        // 以贴图自身为「冻结屏幕」：选区覆盖整张图，画布即图像区域。
+        // screenFrameAppKit 必须是图片区在屏幕上的位置，不能是整个窗口
+        // （窗口还包含底部工具栏区），否则标注坐标会整体偏移。
+        let imageAreaFrame = CGRect(
+            x: editorFrame.minX + imageOriginX,
+            y: editorFrame.minY + toolbarHeight,
+            width: logicalSize.width,
+            height: logicalSize.height
+        )
         self.snapshot = CaptureSnapshot(
             id: 0,
-            screenFrameAppKit: editorFrame,
+            screenFrameAppKit: imageAreaFrame,
             displayBoundsTopLeft: CGRect(origin: .zero, size: logicalSize),
             backingScaleFactor: scale,
             image: image,
@@ -80,20 +110,28 @@ final class PinAnnotationEditor: NSObject, NSWindowDelegate {
             documentMode: true
         )
 
+        // 容器高度 = 图片区 + 底部工具栏区
         let contentSize = editorFrame.size
         container = FlippedContainerView(frame: CGRect(origin: .zero, size: contentSize))
 
         // 底层图像 + 上层标注画布：画布本身不画背景，只叠标注
         imageView = PinAnnotationImageView(
-            frame: CGRect(origin: .zero, size: logicalSize),
+            frame: CGRect(origin: imageOrigin, size: logicalSize),
             image: image
         )
         container.addSubview(imageView)
-        canvas.frame = CGRect(origin: .zero, size: logicalSize)
+        canvas.frame = CGRect(origin: imageOrigin, size: logicalSize)
         container.addSubview(canvas)
 
-        toolbarOverlay = PassthroughOverlayView(frame: CGRect(origin: .zero, size: contentSize))
-        toolbarOverlay.autoresizingMask = [.width, .height]
+        // 工具栏容器只占图片下方的独立区域（顶左坐标），不再覆盖图片内容
+        let toolbarArea = CGRect(
+            x: 0,
+            y: contentSize.height - toolbarHeight,
+            width: contentSize.width,
+            height: toolbarHeight
+        )
+        toolbarOverlay = PassthroughOverlayView(frame: toolbarArea)
+        toolbarOverlay.autoresizingMask = [.width, .minYMargin]
         container.addSubview(toolbarOverlay)
         canvas.externalToolbarContainer = toolbarOverlay
 

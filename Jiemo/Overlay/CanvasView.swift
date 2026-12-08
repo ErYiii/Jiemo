@@ -2061,7 +2061,10 @@ final class CanvasView: NSView {
             let x = ((containerBounds.width - exactSize.width) / 2).rounded()
             let y: CGFloat
             if container.isFlipped {
-                y = max(4 - shadowPad, containerBounds.height - exactSize.height - bottomMargin).rounded()
+                // 工具栏容器现在是图片下方的独立区域：在区内垂直居中，
+                // 并允许少量溢出阴影补偿（NSView 默认不裁剪），确保工具条完整可见
+                let centered = (containerBounds.height - exactSize.height) / 2
+                y = centered.rounded()
             } else {
                 y = bottomMargin
             }

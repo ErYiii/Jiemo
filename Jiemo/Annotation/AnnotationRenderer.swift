@@ -78,6 +78,8 @@ enum AnnotationRenderer {
                 drawText(item, in: ctx)
             case .counter:
                 drawCounter(item, in: ctx)
+            case .watermark:
+                drawWatermark(item, in: ctx)
             case .mosaic, .spotlight, .highlight, .eraser:
                 break
             }
@@ -491,6 +493,47 @@ enum AnnotationRenderer {
                 color: srgbGray(0, alpha: 0.40)
             )
         }
+
+        let framePath = CGPath(rect: CGRect(origin: .zero, size: drawRect.size), transform: nil)
+        let ctFrame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), framePath, nil)
+        CTFrameDraw(ctFrame, ctx)
+        ctx.restoreGState()
+    }
+
+    /// 绘制文字水印：半透明大字，无底卡、无阴影，不遮挡下方内容
+    ///
+    /// 与 drawText 同样使用纯 CoreText，保证导出在后台线程也安全。
+    private static func drawWatermark(_ item: Annotation, in ctx: CGContext) {
+        guard let text = item.text, !text.isEmpty else { return }
+        let drawRect = item.frame.standardized
+        guard drawRect.width >= 1, drawRect.height >= 1 else { return }
+
+        let ctFont = makeTextCTFont(size: item.style.fontSize)
+        let alpha = AnnotationFlowPolicy.watermarkAlpha(requested: item.style.color.alpha)
+        let textCGColor = CGColor(
+            red: CGFloat(item.style.color.red),
+            green: CGFloat(item.style.color.green),
+            blue: CGFloat(item.style.color.blue),
+            alpha: alpha
+        )
+
+        ctx.saveGState()
+        let attributes: [CFString: Any] = [
+            kCTFontAttributeName: ctFont,
+            kCTForegroundColorAttributeName: textCGColor,
+            kCTParagraphStyleAttributeName: makeTextParagraphStyle()
+        ]
+        guard let attributed = CFAttributedStringCreate(
+            kCFAllocatorDefault, text as CFString, attributes as CFDictionary
+        ) else {
+            ctx.restoreGState()
+            return
+        }
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed)
+
+        ctx.translateBy(x: drawRect.minX, y: drawRect.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.textMatrix = .identity
 
         let framePath = CGPath(rect: CGRect(origin: .zero, size: drawRect.size), transform: nil)
         let ctFrame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), framePath, nil)

@@ -16,6 +16,7 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
     case spotlight
     case line
     case eraser
+    case watermark
 
     var id: String { rawValue }
 
@@ -33,6 +34,7 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
         case .spotlight: return "聚光灯"
         case .line: return "直线"
         case .eraser: return "橡皮擦"
+        case .watermark: return "水印"
         }
     }
 
@@ -50,6 +52,7 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
         case .spotlight: return "S"
         case .line: return "I"
         case .eraser: return "E"
+        case .watermark: return "W"
         }
     }
 
@@ -66,7 +69,7 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
         case .counter: return "8"
         case .spotlight: return "9"
         // 1~9 已分配给原有九种工具，新工具只用字母键
-        case .line, .eraser: return ""
+        case .line, .eraser, .watermark: return ""
         }
     }
 
@@ -85,6 +88,7 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
         case .spotlight: return "light.max"
         case .line: return "line.diagonal"
         case .eraser: return "eraser"
+        case .watermark: return "water.waves"
         }
     }
 
@@ -111,7 +115,7 @@ enum AnnotationKind: String, CaseIterable, Identifiable, Equatable, Hashable, Se
 
     /// 是否支持字号与文字底框样式选择
     var supportsFontSize: Bool {
-        self == .text
+        self == .text || self == .watermark
     }
 
     /// 是否支持打码选项

@@ -88,6 +88,8 @@ final class CanvasView: NSView {
     private var toolbarHostingView: NSHostingView<SelectionToolbarView>?
     private var activeTextEditor: InlineTextEditor?
     private var editingExistingTextID: UUID?
+    /// 新建文字类标注时记录目标类型（.text 或 .watermark）
+    private var pendingTextKind: AnnotationKind = .text
     /// 工具条外层为阴影预留的额外内边距补偿（SelectionToolbarView.padding(14) 相对原 4pt 多出 10pt）
     private static let toolbarShadowCompensation: CGFloat = 10.0
 
@@ -889,7 +891,14 @@ final class CanvasView: NSView {
         case .moving(_, let initial, let start):
             let dx = pointInSelection.x - start.x
             let dy = pointInSelection.y - start.y
-            let moved = initial.translated(dx: dx, dy: dy)
+            var moved = initial.translated(dx: dx, dy: dy)
+            // 水印钳制在图片范围内，避免拖出边界后看不见也找不回来
+            if initial.kind == .watermark {
+                moved.frame = AnnotationFlowPolicy.clampToImage(
+                    moved.frame,
+                    imageSize: stateMachine.selection?.size ?? .zero
+                )
+            }
             var doc = undoStack.current
             doc.update(moved)
             undoStack.replaceCurrentWithoutRecording(doc)
@@ -1019,6 +1028,8 @@ final class CanvasView: NSView {
                 doc.append(draft)
                 undoStack.record(doc)
                 syncUndoRedoState()
+                // 画完立刻回选择模式并选中，标注可直接拖动/缩放
+                afterAnnotationCreated(kind: kind, id: draft.id)
             }
             invalidateCanvas()
 
@@ -1079,7 +1090,14 @@ final class CanvasView: NSView {
 
         switch tool {
         case .text:
-            beginNewTextEditor(at: pointInSelection)
+            beginNewTextEditor(at: pointInSelection, kind: .text)
+
+        case .watermark:
+            // 水印默认大字号（未调过时设为 32），复用原地文字输入
+            if editorState.style.fontSize < 28 {
+                editorState.updateFontSize(32)
+            }
+            beginNewTextEditor(at: pointInSelection, kind: .watermark)
 
         case .counter:
             let radius = Annotation.counterRadius
@@ -1140,7 +1158,7 @@ final class CanvasView: NSView {
         shiftPressed: Bool
     ) {
         switch kind {
-        case .rect, .ellipse, .mosaic, .spotlight:
+        case .rect, .ellipse, .mosaic, .spotlight, .watermark:
             let lockSquare = shiftPressed && (kind == .rect || kind == .ellipse)
             draft.frame = GeometryHelpers.makeRect(from: start, to: current, lockSquare: lockSquare)
 
@@ -1181,7 +1199,7 @@ final class CanvasView: NSView {
 
     private func isDraftValid(_ draft: Annotation, kind: AnnotationKind) -> Bool {
         switch kind {
-        case .rect, .ellipse, .mosaic, .spotlight:
+        case .rect, .ellipse, .mosaic, .spotlight, .watermark:
             return draft.frame.width >= 4 && draft.frame.height >= 4
         case .arrow, .line:
             guard draft.points.count >= 2 else { return false }
@@ -1210,9 +1228,10 @@ final class CanvasView: NSView {
         invalidateCanvas()
     }
 
-    private func beginNewTextEditor(at pointInSelection: CGPoint) {
+    private func beginNewTextEditor(at pointInSelection: CGPoint, kind: AnnotationKind = .text) {
         guard let selection = stateMachine.selection else { return }
         editingExistingTextID = nil
+        pendingTextKind = kind
 
         let displayPoint = CoordinateSpace.selectionToDisplayTopLeft(pointInSelection, selectionTopLeft: selection)
         // 按当前字号预留足够高度，避免 32pt 等大字号在选区底边被直接裁切
@@ -1328,17 +1347,38 @@ final class CanvasView: NSView {
             doc.items[index] = updated
         } else {
             let item = Annotation(
-                kind: .text,
+                kind: pendingTextKind,
                 frame: localFrame,
                 style: editorState.style,
                 text: text
             )
             doc.append(item)
+            let kind = pendingTextKind
+            cleanupTextEditor()
+            afterAnnotationCreated(kind: kind, id: item.id)
+            undoStack.record(doc)
+            syncUndoRedoState()
+            return
         }
 
         undoStack.record(doc)
         syncUndoRedoState()
         cleanupTextEditor()
+    }
+
+    /// 标注创建完成后的统一收尾：按策略切回选择模式并选中新标注，
+    /// 让用户松手/回车后立刻能拖动与拖手柄缩放（spec 003 核心）。
+    private func afterAnnotationCreated(kind: AnnotationKind, id: UUID) {
+        guard AnnotationFlowPolicy.shouldReturnToSelectionAfterDrawing(
+            kind: kind,
+            continuousDrawing: false
+        ) else { return }
+        editorState.syncActiveTool(nil)
+        stateMachine.setAnnotating(false)
+        selectAnnotation(id)
+        refreshToolbarVisibilityAndPosition()
+        updateCursorForCurrentPoint()
+        invalidateCanvas()
     }
 
     private func cancelTextEditing() {

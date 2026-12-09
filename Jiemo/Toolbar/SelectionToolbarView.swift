@@ -68,7 +68,7 @@ private struct PrimaryToolBar: View {
     @Bindable var editorState: EditorState
 
     private let orderedTools: [AnnotationKind] = [
-        .rect, .ellipse, .arrow, .line, .pen, .highlight, .text, .mosaic, .counter, .spotlight, .eraser
+        .rect, .ellipse, .arrow, .line, .pen, .highlight, .text, .watermark, .mosaic, .counter, .spotlight, .eraser
     ]
 
     /// 选中工具的高亮块在工具间“滑动”过去，而不是原地闪现

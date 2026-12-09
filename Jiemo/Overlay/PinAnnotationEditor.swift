@@ -32,11 +32,11 @@ final class PinAnnotationEditor: NSObject, NSWindowDelegate {
     /// 额外留 12pt 给阴影与二级面板可能出现的高度波动。
     private static let toolbarReserveHeight: CGFloat = 80
 
-    /// 工具栏完整显示所需的最小宽度（实测一级栏 651pt + 余量）
+    /// 工具栏完整显示所需的最小宽度（实测一级栏 721pt + 余量）
     ///
     /// 贴图比工具栏窄时窗口要扩到这个宽度，否则工具栏左右被裁；
     /// 图片在更宽的窗口里水平居中。
-    private static let toolbarMinWidth: CGFloat = 664
+    private static let toolbarMinWidth: CGFloat = 734
 
     init(
         image: CGImage,

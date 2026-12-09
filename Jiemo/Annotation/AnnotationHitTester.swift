@@ -107,7 +107,7 @@ enum AnnotationHitTester: Sendable {
             }
             return false
 
-        case .text, .mosaic, .spotlight:
+        case .text, .mosaic, .spotlight, .watermark:
             return annotation.frame.standardized.insetBy(dx: -4, dy: -4).contains(point)
 
         case .counter:

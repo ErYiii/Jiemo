@@ -17,8 +17,8 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     MACOSX_DEPLOYMENT_TARGET: "14.0"
-    MARKETING_VERSION: "1.2.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.3.0"
+    CURRENT_PROJECT_VERSION: "3"
     PRODUCT_NAME: "$(TARGET_NAME)"
     # 加固运行时只在 Release 开启：公证的硬性要求；Debug 开启会让测试包注入宿主时触发库校验
     ENABLE_HARDENED_RUNTIME: NO

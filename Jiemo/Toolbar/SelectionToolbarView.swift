@@ -464,11 +464,32 @@ private struct ToolbarIconButton: View {
         .buttonStyle(PressableButtonStyle(pressedScale: 0.86))
         .disabled(!isEnabled)
         .opacity(isEnabled ? 1.0 : 0.34)
-        .help(tooltip)
+        // 系统 .help 要悬停约 1 秒才弹，且在这套无边框浮层窗口上经常不出现；
+        // 改用自定义悬停标签，鼠标一进入就显示工具名与快捷键。
+        .accessibilityLabel(tooltip)
         .onHover { hovering in
             isHovered = hovering
         }
         .animation(.easeOut(duration: 0.1), value: isHovered)
+        .overlay(alignment: .top) {
+            if isHovered && isEnabled {
+                Text(tooltip)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.black.opacity(0.88))
+                    }
+                    // 浮在工具条上方，不遮挡按钮本身；标签不吃鼠标，避免移入时抖动
+                    .offset(y: -34)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.animation(.easeOut(duration: 0.12)))
+            }
+        }
     }
 
     @ViewBuilder

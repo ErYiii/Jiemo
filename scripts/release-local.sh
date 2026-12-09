@@ -102,13 +102,23 @@ cp -R .build/arm64-apple-macosx/release/KeyboardShortcuts_KeyboardShortcuts.bund
 cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
 
 # 图标与资产：从已安装的 1.1.0 备份里取（actool 需要 Xcode 才能编译 Assets.xcassets）
-ICON_SRC="$HOME/Desktop/Jiemo-1.1.0-backup.app/Contents/Resources"
-if [[ -f "$ICON_SRC/AppIcon.icns" ]]; then
+# 图标来源（无 Xcode 时无法用 actool 编译 Assets.xcassets，需复用已编译好的图标）
+ICON_SRC=""
+for candidate in \
+  "/Applications/Jiemo.app/Contents/Resources" \
+  "$ROOT/Build/release/Jiemo.app/Contents/Resources" \
+  "$HOME/Desktop/Jiemo-1.1.0-backup.app/Contents/Resources"; do
+  if [[ -f "$candidate/AppIcon.icns" ]]; then
+    ICON_SRC="$candidate"
+    break
+  fi
+done
+if [[ -n "$ICON_SRC" ]]; then
   cp "$ICON_SRC/AppIcon.icns" "$APP/Contents/Resources/"
   [[ -f "$ICON_SRC/Assets.car" ]] && cp "$ICON_SRC/Assets.car" "$APP/Contents/Resources/"
-  echo "已复用图标资源"
+  echo "已复用图标资源：$ICON_SRC"
 else
-  warn "找不到图标资源（$ICON_SRC/AppIcon.icns），包内将没有图标"
+  fail "找不到已编译的图标资源（AppIcon.icns）。请在有 Xcode 的机器上用 scripts/release.sh 发布"
 fi
 
 echo "APPL" > "$APP/Contents/PkgInfo"
